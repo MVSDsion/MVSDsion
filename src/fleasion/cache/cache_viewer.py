@@ -437,6 +437,21 @@ def _asset_metadata_needs_resolution(info: _ResolvedAssetInfo) -> bool:
     return info.get('creator_id') is not None and info.get('creator_name') is None
 
 
+def _rate_limit_seconds(exc: BaseException) -> float | None:
+    """Return how long Roblox asked us to back off, or None when not rate limited.
+
+    These lookups use the player's own cookie, so ignoring a 429 burns the same
+    account budget the game join request needs (Roblox then shows error 529).
+    """
+    response = getattr(exc, 'response', None)
+    if response is None or response.status_code != 429:
+        return None
+    try:
+        return max(1.0, float(response.headers.get('Retry-After', 60)))
+    except (TypeError, ValueError):
+        return 60.0
+
+
 class NumericSortItem(QTableWidgetItem):
     """Custom table item that sorts based on a numeric value rather than text."""
 
@@ -1546,6 +1561,7 @@ class CacheViewerTab(QWidget):
         ] = {}  # asset_id -> resolved metadata, hash, row
         self._resolver_row_count = 0
         self._name_resolver_stop = threading.Event()
+        self._name_resolver_backoff = 0.0  # seconds Roblox asked us to wait after a 429
         self._name_resolver_thread: threading.Thread | None = None
         self._shutting_down = False
         self._ui_ready = False
@@ -3565,6 +3581,9 @@ class CacheViewerTab(QWidget):
             except requests.RequestException as e:
                 # If user batch lookup fails, continue without user names
                 log_buffer.log('Scraper', f'[Name Resolver] Failed to fetch user names: {e}')
+                if (wait := _rate_limit_seconds(e)) is not None:
+                    self._name_resolver_backoff = wait
+                    return result
             else:
                 result.update(_creator_names_from_response(response_json))
 
@@ -3580,6 +3599,10 @@ class CacheViewerTab(QWidget):
             except requests.RequestException as e:
                 # If a single group lookup fails, skip that group
                 log_buffer.log('Scraper', f'[Name Resolver] Failed to fetch group {gid}: {e}')
+                if (wait := _rate_limit_seconds(e)) is not None:
+                    # Rate limited: every further group would 429 too
+                    self._name_resolver_backoff = wait
+                    break
                 continue
             if not isinstance(response_json, dict):
                 continue
@@ -3641,7 +3664,7 @@ class CacheViewerTab(QWidget):
                 asset_data_map = self._fetch_asset_names(batch, cookie)
             except (RuntimeError, TypeError, ValueError, requests.RequestException) as exc:
                 log_buffer.log('Scraper', f'[Name Resolver] Fetch failed: {exc}')
-                self._name_resolver_stop.wait(delay)
+                self._name_resolver_stop.wait(_rate_limit_seconds(exc) or delay)
                 continue
 
             if self._name_resolver_stop.is_set():
@@ -3733,7 +3756,10 @@ class CacheViewerTab(QWidget):
             # After resolving a batch, sync visible rows through a queued Qt signal.
             self._sync_table_requested.emit()
 
-            self._name_resolver_stop.wait(delay)
+            backoff, self._name_resolver_backoff = self._name_resolver_backoff, 0.0
+            if backoff:
+                log_buffer.log('Scraper', f'[Name Resolver] Rate limited; pausing {backoff:.0f}s')
+            self._name_resolver_stop.wait(backoff or delay)
 
     def _get_selected_asset(self) -> _AssetRecord | None:
         """Get the currently selected asset."""
