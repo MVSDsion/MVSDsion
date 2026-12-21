@@ -69,7 +69,10 @@ jobs:
             os: windows-latest
             artifact_name: MVSDsion-v${{ needs.prepare.outputs.artifact_version }}-Windows.exe
             artifact_path: dist/MVSDsion-v*-Windows.exe
-          # MVSDsion is Windows-only (Linux/macOS builds were removed)
+          - name: Linux
+            os: ubuntu-latest
+            artifact_name: MVSDsion-v${{ needs.prepare.outputs.artifact_version }}-Linux
+            artifact_path: dist/MVSDsion-v*-Linux
 
     steps:
       - name: Checkout ref
