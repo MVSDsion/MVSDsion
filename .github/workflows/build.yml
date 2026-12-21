@@ -70,7 +70,9 @@ jobs:
             artifact_name: MVSDsion-v${{ needs.prepare.outputs.artifact_version }}-Windows.exe
             artifact_path: dist/MVSDsion-v*-Windows.exe
           - name: Linux
-            os: ubuntu-latest
+            # Oldest supported LTS: its system libs (bundled by PyInstaller) target
+            # baseline x86-64, so the build runs on older CPUs without AVX2
+            os: ubuntu-22.04
             artifact_name: MVSDsion-v${{ needs.prepare.outputs.artifact_version }}-Linux
             artifact_path: dist/MVSDsion-v*-Linux
 
