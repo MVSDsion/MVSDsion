@@ -182,6 +182,11 @@ _HOST_AUDIO_LIB_PREFIXES = (
 
 _HOST_FONTCONFIG_LIB_PREFIXES = ('libfontconfig.so',)
 
+# The build runner's zlib (libz.so.1) is compiled for a newer CPU baseline than
+# some targets. On older processors without AVX2 it raises an invalid-opcode
+# trap at import. Use the target system's zlib, which every Linux desktop ships.
+_HOST_COMPRESSION_LIB_PREFIXES = ('libz.so',)
+
 # The Linux virtual-keyboard input plugin is the only consumer of this QML/
 # Qt Quick chain. Fleasion uses Qt Widgets, so its inclusion is unnecessary
 _UNUSED_LINUX_QT_VIRTUAL_KEYBOARD_NAMES = {
@@ -462,6 +467,16 @@ if sys.platform.startswith('linux'):
     a.binaries = _drop_entries(
         a.binaries,
         lambda entry: _entry_name_startswith(entry, _HOST_FONTCONFIG_LIB_PREFIXES),
+    )
+    # The runner's zlib can be built for a newer CPU than the target. Drop it so
+    # the frozen app loads the target system's libz.so.1 (see constant above).
+    a.binaries = _drop_entries(
+        a.binaries,
+        lambda entry: _entry_name_startswith(entry, _HOST_COMPRESSION_LIB_PREFIXES),
+    )
+    a.datas = _drop_entries(
+        a.datas,
+        lambda entry: _entry_name_startswith(entry, _HOST_COMPRESSION_LIB_PREFIXES),
     )
 pyz = PYZ(a.pure)
 
