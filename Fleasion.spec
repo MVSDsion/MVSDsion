@@ -492,7 +492,9 @@ exe = EXE(
     name='MVSDsion' if _onedir else _exe_name,
     debug=False,
     bootloader_ignore_signals=False,
-    strip=sys.platform.startswith('linux'),
+    # Stripping corrupts patchelf-modified wheel libs (numpy's OpenBLAS: "ELF load
+    # command address/offset not page-aligned"), so keep them as shipped
+    strip=False,
     upx=_use_upx,
     upx_exclude=[
         *_NUMPY_UPX_EXCLUDES,
