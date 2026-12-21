@@ -252,7 +252,7 @@ desktop.ini
 # Dev folder
 _dev/
 
-# MVSDsion website lives in its own repository (DonKoldo/MVSDsion-web)
+# MVSDsion website lives in its own repository
 MVSDsion webside/
 
 # Rust launcher build output
