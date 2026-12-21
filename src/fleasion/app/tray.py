@@ -11,6 +11,11 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast, override
 
+lazy from fleasion.gui import linux_hotkeys, windows_hotkeys
+lazy from fleasion.utils.integration import autostart, shortcuts as desktop_integration
+lazy from fleasion.utils.linux import desktop as platform_linux
+lazy from fleasion.utils.macos import desktop as platform_macos, proxy_helper as macos_proxy_helper
+
 if sys.platform == 'win32':
     import winreg
 
@@ -45,7 +50,8 @@ from fleasion.app.elevation import (
 )
 from fleasion.app.linux_client_mismatch import LinuxClientMismatchWatcher
 from fleasion.app.restart import restart_fleasion_normally
-from fleasion.appearance import ACCENT_KEYS, COLOR_MODES
+from fleasion.appearance import ACCENT_KEYS, COLOR_MODES, STYLES
+from fleasion.config.types import ProxyMode
 from fleasion.gui import (
     AboutWindow,
     DeleteCacheWindow,
@@ -54,6 +60,7 @@ from fleasion.gui import (
     ThemeManager,
 )
 from fleasion.gui.appearance_controls import choice_label, swatch_icon
+from fleasion.gui.bindings import bind_check, bind_member
 from fleasion.localization import tr
 from fleasion.utils import (
     app_discord,
@@ -67,16 +74,17 @@ from fleasion.utils import (
     open_folder,
     run_in_thread,
 )
-from fleasion.utils.linux_clients import LINUX_CLIENTS_BY_KEY
+from fleasion.utils.linux.client_registry import LINUX_CLIENTS_BY_KEY
 
 if TYPE_CHECKING:
+    from fleasion.app.macos_menu_bridge import MacOSMenuBridge
     from fleasion.app.roblox_monitor import RobloxExitMonitor
-    from fleasion.config.manager import ConfigManager
+    from fleasion.config.app_config import AppConfig
     from fleasion.gui.hotkeys.types import CustomFFlagHotkeyController
     from fleasion.modifications.manager import ModificationManager
     from fleasion.proxy.addons.cache_scraper import CacheScraper
-    from fleasion.proxy.env_lifecycle import EnvProxyLifecycleController
     from fleasion.proxy.master import ProxyMaster
+    from fleasion.proxy.runtime.env_lifecycle import EnvProxyLifecycleController
 
 
 def _register_notification_app_id(app_id: str, icon_path: Path | None) -> bool:
@@ -274,13 +282,13 @@ class SystemTray:
     def __init__(
         self,
         app: QApplication,
-        config_manager: ConfigManager,
+        app_config: AppConfig,
         proxy_master: ProxyMaster,
         mod_manager: ModificationManager | None = None,
         roblox_monitor: RobloxExitMonitor | None = None,
     ) -> None:
         self.app = app
-        self.config_manager = config_manager
+        self.app_config = app_config
         self.proxy_master = proxy_master
         self.mod_manager = mod_manager
         self.roblox_monitor = roblox_monitor
@@ -288,14 +296,12 @@ class SystemTray:
         self.custom_fflag_hotkeys: CustomFFlagHotkeyController | None = None
         hotkey_controller: CustomFFlagHotkeyController | None = None
         if sys.platform == 'win32':
-            hotkey_module = importlib.import_module('fleasion.gui.windows_hotkeys')
-            hotkey_controller = hotkey_module.WindowsCustomFFlagHotkeyController(
-                config_manager, proxy_master, app
+            hotkey_controller = windows_hotkeys.WindowsCustomFFlagHotkeyController(
+                app_config.settings, proxy_master, app
             )
         elif sys.platform.startswith('linux'):
-            hotkey_module = importlib.import_module('fleasion.gui.linux_hotkeys')
-            hotkey_controller = hotkey_module.LinuxCustomFFlagHotkeyController(
-                config_manager, proxy_master, app
+            hotkey_controller = linux_hotkeys.LinuxCustomFFlagHotkeyController(
+                app_config.settings, proxy_master, app
             )
 
         self.custom_fflag_hotkeys = hotkey_controller
@@ -310,6 +316,7 @@ class SystemTray:
         self._notification_app_id: str | None = None
         self._xfce_notification: _XfceTrayNotification | None = None
         self._tray_cleaned_up = False
+        self._macos_menu_bridge: MacOSMenuBridge | None = None
         self._linux_client_mismatch_watcher: LinuxClientMismatchWatcher | None = None
         self._linux_client_mismatch_dialog: QMessageBox | None = None
 
@@ -322,18 +329,21 @@ class SystemTray:
         self.menu = QMenu()
         self._create_menu()
         self.menu.aboutToShow.connect(self._ensure_exit_action_enabled)
-        self.tray.setContextMenu(self.menu)
+        if sys.platform != 'darwin':
+            self.tray.setContextMenu(self.menu)
 
-        # Apply initial theme
         ThemeManager.events().changed.connect(self._sync_appearance_actions)
-        ThemeManager.apply_from_config(self.config_manager)
+        app_config.settings.follow(self.tray, 'always_on_top', slot=self._apply_always_on_top)
 
         # Connect tray activation signal
         self.tray.activated.connect(self._on_tray_activated)
 
-        # Show tray icon
-        self.tray.show()
-        if not QSystemTrayIcon.isSystemTrayAvailable():
+        # macOS displays its menu in a separate accessory-only process.
+        if sys.platform != 'darwin':
+            self.tray.show()
+        if sys.platform == 'darwin':
+            log_buffer.log('Tray', 'macOS status item is owned by the accessory menu agent')
+        elif not QSystemTrayIcon.isSystemTrayAvailable():
             log_buffer.log('Tray', 'No system tray/menu-bar host is available')
         elif not self.tray.isVisible():
             log_buffer.log('Tray', 'System tray/menu-bar icon did not become visible')
@@ -344,7 +354,7 @@ class SystemTray:
             )
 
         if sys.platform.startswith('linux'):
-            watcher = LinuxClientMismatchWatcher(config_manager, proxy_master, self.tray)
+            watcher = LinuxClientMismatchWatcher(app_config, proxy_master, self.tray)
             watcher.mismatch_detected.connect(self._show_linux_client_mismatch)
             self._linux_client_mismatch_watcher = watcher
 
@@ -442,10 +452,10 @@ class SystemTray:
     def _populate_configs_menu(self) -> None:
         """Populate the Configs submenu with current configs."""
         self.configs_menu.clear()
-        for name in self.config_manager.config_names:
+        for name in self.app_config.profiles.names():
             action = QAction(name, self.configs_menu)
             action.setCheckable(True)
-            action.setChecked(self.config_manager.is_config_enabled(name))
+            action.setChecked(self.app_config.profiles.is_enabled(name))
 
             def toggle_config(_checked: bool = False, config_name: str = name) -> None:
                 self._toggle_config(config_name)
@@ -455,7 +465,7 @@ class SystemTray:
 
     def _toggle_config(self, name: str) -> None:
         """Toggle a config's enabled state."""
-        self.config_manager.toggle_config_enabled(name)
+        self.app_config.profiles.toggle_enabled(name)
 
     def _create_settings_menu(self) -> None:
         """Create the Settings submenu."""
@@ -493,7 +503,7 @@ class SystemTray:
                 action = QAction(text, submenu)
                 if key == 'accent':
                     action.setIcon(
-                        swatch_icon(name, custom_color=self.config_manager.custom_accent_color)
+                        swatch_icon(name, custom_color=self.app_config.settings.custom_accent_color)
                     )
                 action.setCheckable(True)
                 group.addAction(action)
@@ -516,12 +526,7 @@ class SystemTray:
         ]:
             action = QAction(label, export_menu)
             action.setCheckable(True)
-            action.setChecked(self.config_manager.is_export_naming_enabled(option))
-
-            def toggle_export(_checked: bool = False, export_option: str = option) -> None:
-                self._toggle_export_naming(export_option)
-
-            action.triggered.connect(toggle_export)
+            bind_member(action, self.app_config.settings, 'export_naming', option)
             export_menu.addAction(action)
             self.export_naming_actions[option] = action
 
@@ -534,8 +539,7 @@ class SystemTray:
         # Always on Top toggle
         self.always_on_top_action = QAction(tr('ui.tray.always_on_top'), convenience_menu)
         self.always_on_top_action.setCheckable(True)
-        self.always_on_top_action.setChecked(self.config_manager.always_on_top)
-        self.always_on_top_action.triggered.connect(self._toggle_always_on_top)
+        bind_check(self.always_on_top_action, self.app_config.settings, 'always_on_top')
         convenience_menu.addAction(self.always_on_top_action)
 
         # Open dashboard on launch
@@ -543,8 +547,7 @@ class SystemTray:
             tr('ui.tray.open_dashboard_on_start'), convenience_menu
         )
         self.open_dashboard_action.setCheckable(True)
-        self.open_dashboard_action.setChecked(self.config_manager.open_dashboard_on_launch)
-        self.open_dashboard_action.triggered.connect(self._toggle_open_dashboard_on_launch)
+        bind_check(self.open_dashboard_action, self.app_config.settings, 'open_dashboard_on_launch')
         convenience_menu.addAction(self.open_dashboard_action)
 
         # Auto delete cache on Roblox exit
@@ -552,15 +555,15 @@ class SystemTray:
             tr('ui.tray.auto_clear_cache_on_exit'), convenience_menu
         )
         self.auto_delete_cache_action.setCheckable(True)
-        self.auto_delete_cache_action.setChecked(self.config_manager.auto_delete_cache_on_exit)
-        self.auto_delete_cache_action.triggered.connect(self._toggle_auto_delete_cache)
+        bind_check(
+            self.auto_delete_cache_action, self.app_config.settings, 'auto_delete_cache_on_exit'
+        )
         convenience_menu.addAction(self.auto_delete_cache_action)
 
         # Clear cache on launch
         self.clear_cache_action = QAction(tr('ui.tray.clear_cache_on_launch'), convenience_menu)
         self.clear_cache_action.setCheckable(True)
-        self.clear_cache_action.setChecked(self.config_manager.clear_cache_on_launch)
-        self.clear_cache_action.triggered.connect(self._toggle_clear_cache_on_launch)
+        bind_check(self.clear_cache_action, self.app_config.settings, 'clear_cache_on_launch')
         convenience_menu.addAction(self.clear_cache_action)
 
         # Run on Boot
@@ -569,7 +572,10 @@ class SystemTray:
             convenience_menu,
         )
         self.run_on_boot_action.setCheckable(True)
-        self.run_on_boot_action.setChecked(self.config_manager.run_on_boot)
+        self._show_run_on_boot()
+        self.app_config.settings.follow(
+            self.run_on_boot_action, 'run_on_boot', slot=self._show_run_on_boot
+        )
         self.run_on_boot_action.triggered.connect(self._toggle_run_on_boot)
         convenience_menu.addAction(self.run_on_boot_action)
 
@@ -577,7 +583,12 @@ class SystemTray:
             tr('ui.tray.create_desktop_start_menu_integration_on_boot'), convenience_menu
         )
         self.desktop_integration_action.setCheckable(True)
-        self.desktop_integration_action.setChecked(self.config_manager.desktop_integration)
+        self._show_desktop_integration()
+        self.app_config.settings.follow(
+            self.desktop_integration_action,
+            'desktop_integration',
+            slot=self._show_desktop_integration,
+        )
         self.desktop_integration_action.triggered.connect(self._toggle_desktop_integration)
         convenience_menu.addAction(self.desktop_integration_action)
 
@@ -586,16 +597,18 @@ class SystemTray:
             tr('ui.tray.close_roblox_on_open'), convenience_menu
         )
         self.close_scraped_games_action.setCheckable(True)
-        self.close_scraped_games_action.setChecked(self.config_manager.close_scraped_games_on_open)
-        self.close_scraped_games_action.triggered.connect(self._toggle_close_scraped_games)
+        bind_check(
+            self.close_scraped_games_action,
+            self.app_config.settings,
+            'close_scraped_games_on_open',
+        )
         convenience_menu.addAction(self.close_scraped_games_action)
         self.close_scraped_games_action.setVisible(False)  # Scraped games are hidden
 
         # Close to Tray
         self.close_to_tray_action = QAction(tr('ui.tray.close_to_tray'), convenience_menu)
         self.close_to_tray_action.setCheckable(True)
-        self.close_to_tray_action.setChecked(self.config_manager.close_to_tray)
-        self.close_to_tray_action.triggered.connect(self._toggle_close_to_tray)
+        bind_check(self.close_to_tray_action, self.app_config.settings, 'close_to_tray')
         convenience_menu.addAction(self.close_to_tray_action)
 
         settings_menu.addMenu(convenience_menu)
@@ -606,15 +619,13 @@ class SystemTray:
         # Show Names
         self.show_names_action = QAction(tr('ui.tray.show_names'), scraper_menu)
         self.show_names_action.setCheckable(True)
-        self.show_names_action.setChecked(self.config_manager.show_names)
-        self.show_names_action.triggered.connect(self._toggle_show_names)
+        bind_check(self.show_names_action, self.app_config.settings, 'show_names')
         scraper_menu.addAction(self.show_names_action)
 
         # Show User ID
         self.show_creator_id_action = QAction(tr('ui.tray.show_user_id'), scraper_menu)
         self.show_creator_id_action.setCheckable(True)
-        self.show_creator_id_action.setChecked(self.config_manager.show_creator_id)
-        self.show_creator_id_action.triggered.connect(self._toggle_show_creator_id)
+        bind_check(self.show_creator_id_action, self.app_config.settings, 'show_creator_id')
         scraper_menu.addAction(self.show_creator_id_action)
 
         settings_menu.addMenu(scraper_menu)
@@ -625,40 +636,36 @@ class SystemTray:
             tr('ui.tray.show_replacer_notifications'), scraped_games_menu
         )
         self.show_replacer_notifications_action.setCheckable(True)
-        self.show_replacer_notifications_action.setChecked(
-            self.config_manager.show_replacer_notifications
-        )
-        self.show_replacer_notifications_action.triggered.connect(
-            self._toggle_show_replacer_notifications
+        bind_check(
+            self.show_replacer_notifications_action,
+            self.app_config.settings,
+            'show_replacer_notifications',
         )
         scraped_games_menu.addAction(self.show_replacer_notifications_action)
         self.close_viewer_on_replace_action = QAction(
             tr('ui.tray.close_viewer_on_replace'), scraped_games_menu
         )
         self.close_viewer_on_replace_action.setCheckable(True)
-        self.close_viewer_on_replace_action.setChecked(self.config_manager.close_viewer_on_replace)
-        self.close_viewer_on_replace_action.triggered.connect(self._toggle_close_viewer_on_replace)
+        bind_check(
+            self.close_viewer_on_replace_action,
+            self.app_config.settings,
+            'close_viewer_on_replace',
+        )
         scraped_games_menu.addAction(self.close_viewer_on_replace_action)
         self.close_scraped_games_menu_on_open_action = QAction(
             tr('ui.tray.close_scraped_games_menu_on_open'), scraped_games_menu
         )
         self.close_scraped_games_menu_on_open_action.setCheckable(True)
-        self.close_scraped_games_menu_on_open_action.setChecked(
-            self.config_manager.close_scraped_games_menu_on_open
-        )
-        self.close_scraped_games_menu_on_open_action.triggered.connect(
-            self._toggle_close_scraped_games_menu_on_open
+        bind_check(
+            self.close_scraped_games_menu_on_open_action,
+            self.app_config.settings,
+            'close_scraped_games_menu_on_open',
         )
         scraped_games_menu.addAction(self.close_scraped_games_menu_on_open_action)
         settings_menu.addMenu(scraped_games_menu)
         scraped_games_menu.menuAction().setVisible(False)
 
         self.menu.addMenu(settings_menu)
-
-    def refresh_settings_tab(self) -> None:
-        """Push current config state to the Settings tab if the dashboard is open."""
-        if self.dashboard_window:
-            self.dashboard_window.refresh_settings_tab()
 
     def _cache_scraper(self) -> CacheScraper:
         return self.proxy_master.cache_scraper
@@ -681,11 +688,11 @@ class SystemTray:
 
     def set_proxy_features_enabled(self, enabled: bool) -> None:
         """Persist and apply the top-level proxy feature toggle."""
-        self.config_manager.proxy_features_enabled = enabled
-        enabled = self.config_manager.proxy_features_enabled
+        self.app_config.settings.proxy_features_enabled = enabled
+        enabled = self.app_config.settings.proxy_features_enabled
 
         if enabled:
-            if self.config_manager.proxy_mode == 'env':
+            if self.app_config.settings.proxy_mode is ProxyMode.ENV:
                 # Env Proxy binds only a loopback high port. Any protected
                 # macOS cacert.pem fallback is requested only if direct patching fails.
                 self.proxy_master.start()
@@ -698,17 +705,11 @@ class SystemTray:
                     and self.roblox_monitor.is_player_running()
                 ):
                     if sys.platform.startswith('linux'):
-                        platform_linux = importlib.import_module(
-                            '.utils.platform_linux', __package__
-                        )
                         exe_path = Path(platform_linux.selected_linux_client_app_id())
                     else:
                         exe_path = get_roblox_player_exe_path()
                     run_in_thread(lifecycle.handle_player_launch)(exe_path)
             elif sys.platform == 'darwin':
-                macos_proxy_helper = importlib.import_module(
-                    '.utils.macos_proxy_helper', __package__
-                )
                 if macos_proxy_helper.helper_is_ready():
                     self.proxy_master.start()
                 else:
@@ -716,7 +717,7 @@ class SystemTray:
                     if ok:
                         self.proxy_master.start()
                     else:
-                        self.config_manager.proxy_features_enabled = False
+                        self.app_config.settings.proxy_features_enabled = False
                         log_buffer.log(
                             'ProxyHelper',
                             f'macOS proxy helper installation failed: {detail}',
@@ -726,12 +727,13 @@ class SystemTray:
                 self.proxy_master.start()
             else:
                 log_buffer.log('Proxy', 'Proxy features enabled: requesting administrator relaunch')
+                self.app_config.file.flush()
                 if _relaunch_as_admin():
                     self._exiting = True
                     self.app.quit()
                     return
 
-                self.config_manager.proxy_features_enabled = False
+                self.app_config.settings.proxy_features_enabled = False
                 log_buffer.log(
                     'Proxy',
                     'Administrator relaunch was cancelled; proxy features remain disabled',
@@ -746,7 +748,6 @@ class SystemTray:
         self.update_status()
         if self.dashboard_window:
             self.dashboard_window.set_proxy_features_enabled(enabled)
-        self.refresh_settings_tab()
 
     def notify_proxy_mode_changed(self) -> None:
         """Let the dashboard's Proxy tab know hosts/env mode was switched in Settings."""
@@ -755,88 +756,52 @@ class SystemTray:
 
     def _sync_appearance_actions(self) -> None:
         for actions, current in (
-            (self.style_actions, self.config_manager.appearance_style),
-            (self.color_mode_actions, self.config_manager.color_mode),
-            (self.accent_actions, self.config_manager.accent_color),
+            (self.style_actions, self.app_config.settings.appearance_style),
+            (self.color_mode_actions, self.app_config.settings.color_mode),
+            (self.accent_actions, self.app_config.settings.accent_color),
         ):
             for name, action in actions.items():
                 action.setChecked(name == current or (name == 'Custom' and current.startswith('#')))
         # Theme and System swatches follow the active theme and desktop
         for name, action in self.accent_actions.items():
-            action.setIcon(swatch_icon(name, custom_color=self.config_manager.custom_accent_color))
+            action.setIcon(
+                swatch_icon(name, custom_color=self.app_config.settings.custom_accent_color)
+            )
 
     def _set_appearance(self, key: str, value: str, _checked: bool = False) -> None:
         if key in {'style', 'color_mode', 'accent'}:
             ThemeManager.set_preference(
-                self.config_manager, cast("Literal['style', 'color_mode', 'accent']", key), value
+                self.app_config.settings,
+                cast("Literal['style', 'color_mode', 'accent']", key),
+                value,
             )
 
-    def set_theme(self, theme: str) -> None:
-        """Apply a legacy theme command through the independent preferences."""
-        self.config_manager.theme = theme
-        ThemeManager.apply_from_config(self.config_manager)
-        self.refresh_settings_tab()
+    def _show_run_on_boot(self) -> None:
+        with QSignalBlocker(self.run_on_boot_action):
+            self.run_on_boot_action.setChecked(self.app_config.settings.run_on_boot)
 
-    def _toggle_export_naming(self, option: str) -> None:
-        """Toggle an export naming option."""
-        new_state = self.config_manager.toggle_export_naming(option)
-        self.export_naming_actions[option].setChecked(new_state)
-        self.refresh_settings_tab()
-
-    def _toggle_always_on_top(self) -> None:
-        """Toggle always on top setting."""
-        new_state = not self.config_manager.always_on_top
-        self.config_manager.always_on_top = new_state
-        self.always_on_top_action.setChecked(new_state)
-
-        # Apply to all open windows (only if they're visible)
-
-        for window in self.open_windows:
-            if window.isVisible():
-                flags = window.windowFlags()
-                if new_state:
-                    flags |= Qt.WindowType.WindowStaysOnTopHint
-                else:
-                    flags &= ~Qt.WindowType.WindowStaysOnTopHint
-                window.setWindowFlags(flags)
-                window.show()
-        self.refresh_settings_tab()
-
-    def _toggle_open_dashboard_on_launch(self) -> None:
-        """Toggle open dashboard on launch setting."""
-        new_state = not self.config_manager.open_dashboard_on_launch
-        self.config_manager.open_dashboard_on_launch = new_state
-        self.open_dashboard_action.setChecked(new_state)
-        self.refresh_settings_tab()
-
-    def _toggle_auto_delete_cache(self) -> None:
-        """Toggle auto delete cache on Roblox exit setting."""
-        new_state = not self.config_manager.auto_delete_cache_on_exit
-        self.config_manager.auto_delete_cache_on_exit = new_state
-        self.auto_delete_cache_action.setChecked(new_state)
-        self.refresh_settings_tab()
+    def _show_desktop_integration(self) -> None:
+        with QSignalBlocker(self.desktop_integration_action):
+            self.desktop_integration_action.setChecked(self.app_config.settings.desktop_integration)
 
     def _toggle_run_on_boot(self) -> None:
         """Toggle run-on-boot for the current platform."""
-        autostart = importlib.import_module('fleasion.utils.autostart')
         checked = self.run_on_boot_action.isChecked()
         ok = autostart.sync_autostart(
             checked,
             CONFIG_DIR,
-            proxy_mode=self.config_manager.proxy_mode,
+            proxy_mode=self.app_config.settings.proxy_mode,
         )
         if ok:
-            self.config_manager.run_on_boot = checked
-            self.refresh_settings_tab()
+            self.app_config.settings.run_on_boot = checked
         else:
             if sys.platform == 'win32':
                 if show_run_on_boot_failure(
                     None,
-                    self.config_manager.proxy_mode,
+                    self.app_config.settings.proxy_mode,
                     enabled=checked,
                 ):
-                    self.config_manager.run_on_boot = checked
-                    self.refresh_settings_tab()
+                    self.app_config.settings.run_on_boot = checked
                     return
             # Revert UI state and show error dialog with detail
             self.run_on_boot_action.setChecked(not checked)
@@ -853,7 +818,7 @@ class SystemTray:
             message = tr('tray.autostart.registration_failed')
             if sys.platform == 'win32':
                 message += '\n\n' + autostart.windows_autostart_privilege_hint(
-                    self.config_manager.proxy_mode
+                    self.app_config.settings.proxy_mode
                 )
             warn.setText(message)
             if on_top:
@@ -862,17 +827,15 @@ class SystemTray:
 
     def _toggle_desktop_integration(self) -> None:
         """Toggle desktop/start-menu integration for the current platform."""
-        desktop_integration = importlib.import_module('fleasion.utils.desktop_integration')
         checked = self.desktop_integration_action.isChecked()
         ok = desktop_integration.sync_desktop_integration(checked)
         if ok:
-            self.config_manager.desktop_integration = checked
-            if sys.platform.startswith('linux') and self.config_manager.run_on_boot:
-                autostart = importlib.import_module('fleasion.utils.autostart')
+            self.app_config.settings.desktop_integration = checked
+            if sys.platform.startswith('linux') and self.app_config.settings.run_on_boot:
                 if not autostart.sync_autostart(
                     enabled=True,
                     config_dir=CONFIG_DIR,
-                    proxy_mode=self.config_manager.proxy_mode,
+                    proxy_mode=self.app_config.settings.proxy_mode,
                 ):
                     top = QApplication.topLevelWidgets()
                     parent = next((w for w in top if w.isVisible()), None)
@@ -881,7 +844,6 @@ class SystemTray:
                     warn.setIcon(QMessageBox.Icon.Warning)
                     warn.setText(tr('ui.tray.failed_to_refresh_autostart_after_changing_desktop'))
                     warn.exec()
-            self.refresh_settings_tab()
         else:
             self.desktop_integration_action.setChecked(not checked)
 
@@ -899,75 +861,17 @@ class SystemTray:
                 warn.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
             warn.exec()
 
-    def _toggle_clear_cache_on_launch(self) -> None:
-        """Toggle clear cache on launch setting."""
-        new_state = not self.config_manager.clear_cache_on_launch
-        self.config_manager.clear_cache_on_launch = new_state
-        self.clear_cache_action.setChecked(new_state)
-        self.refresh_settings_tab()
-
-    def _toggle_close_scraped_games(self) -> None:
-        """Toggle close Roblox on open setting."""
-        new_state = not self.config_manager.close_scraped_games_on_open
-        self.config_manager.close_scraped_games_on_open = new_state
-        self.close_scraped_games_action.setChecked(new_state)
-        self.refresh_settings_tab()
-
-    def _toggle_close_viewer_on_replace(self) -> None:
-        """Toggle close viewer on replace setting."""
-        new_state = not self.config_manager.close_viewer_on_replace
-        self.config_manager.close_viewer_on_replace = new_state
-        self.close_viewer_on_replace_action.setChecked(new_state)
-        self.refresh_settings_tab()
-
-    def _toggle_close_scraped_games_menu_on_open(self) -> None:
-        """Toggle close Scraped Games menu on JSON open setting."""
-        new_state = not self.config_manager.close_scraped_games_menu_on_open
-        self.config_manager.close_scraped_games_menu_on_open = new_state
-        self.close_scraped_games_menu_on_open_action.setChecked(new_state)
-        self.refresh_settings_tab()
-
-    def _toggle_show_replacer_notifications(self) -> None:
-        """Toggle replacer notification popups."""
-        new_state = not self.config_manager.show_replacer_notifications
-        self.config_manager.show_replacer_notifications = new_state
-        self.show_replacer_notifications_action.setChecked(new_state)
-        self.refresh_settings_tab()
-
-    def _toggle_close_to_tray(self) -> None:
-        """Toggle close to tray setting."""
-        new_state = not self.config_manager.close_to_tray
-        self.config_manager.close_to_tray = new_state
-        self.close_to_tray_action.setChecked(new_state)
-        self.refresh_settings_tab()
-
-    def _toggle_show_names(self) -> None:
-        """Toggle Show Names setting."""
-        new_state = not self.config_manager.show_names
-        self.config_manager.show_names = new_state
-        self.show_names_action.setChecked(new_state)
-        if self.dashboard_window:
-            self.dashboard_window.apply_cache_viewer_display_setting(
-                'show_names',
-                enabled=new_state,
-            )
-        self.refresh_settings_tab()
-
-    def _toggle_show_creator_id(self) -> None:
-        """Toggle Show User ID setting."""
-        new_state = not self.config_manager.show_creator_id
-        self.config_manager.show_creator_id = new_state
-        self.show_creator_id_action.setChecked(new_state)
-        if self.dashboard_window:
-            self.dashboard_window.apply_cache_viewer_display_setting(
-                'show_creator_id',
-                enabled=new_state,
-            )
-        self.refresh_settings_tab()
+    def _apply_always_on_top(self) -> None:
+        """Pin or unpin every visible window to match the setting."""
+        enabled = self.app_config.settings.always_on_top
+        for window in self.open_windows:
+            if window.isVisible():
+                window.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
+                window.show()
 
     def _apply_always_on_top_to_window(self, window: QWidget) -> None:
         """Apply always on top setting to a window."""
-        if self.config_manager.always_on_top:
+        if self.app_config.settings.always_on_top:
             flags = window.windowFlags()
             flags |= Qt.WindowType.WindowStaysOnTopHint
             window.setWindowFlags(flags)
@@ -1015,11 +919,11 @@ class SystemTray:
             return
 
         window = ReplacerConfigWindow(
-            self.config_manager,  # pyright: ignore[reportArgumentType]
+            self.app_config,
             self.proxy_master,
             self.mod_manager,
             self.roblox_monitor,
-            system_tray=self,  # pyright: ignore[reportArgumentType]
+            system_tray=self,
             hotkey_controller=self.custom_fflag_hotkeys,
         )
         window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -1035,7 +939,7 @@ class SystemTray:
         if self.dashboard_window in self.open_windows:
             self.open_windows.remove(self.dashboard_window)
         self.dashboard_window = None
-        if not self._exiting and not self.config_manager.close_to_tray:
+        if not self._exiting and not self.app_config.settings.close_to_tray:
             self.exit_app()
 
     def _open_linux_client_settings(self) -> None:
@@ -1078,8 +982,6 @@ class SystemTray:
             tr('app.linux_client.mismatch.open_settings'), QMessageBox.ButtonRole.ActionRole
         )
         dialog.addButton(tr('app.common.not_now'), QMessageBox.ButtonRole.RejectRole)
-        if icon_path := get_icon_path():
-            dialog.setWindowIcon(QIcon(str(icon_path)))
 
         def on_button_clicked(button: QAbstractButton) -> None:
             if button is open_settings:
@@ -1109,7 +1011,6 @@ class SystemTray:
         """Keep the macOS dashboard visible when Fleasion loses focus."""
         if sys.platform != 'darwin':
             return
-        platform_macos = importlib.import_module('fleasion.utils.platform_macos')
         if not platform_macos.set_application_foreground_mode(enabled):
             log_buffer.log('App', 'macOS dashboard activation-policy update was rejected')
         elif enabled and (icon_path := get_icon_path()):
@@ -1119,6 +1020,10 @@ class SystemTray:
     def exiting(self) -> bool:
         return self._exiting
 
+    def set_macos_menu_bridge(self, bridge: MacOSMenuBridge) -> None:
+        """Connect macOS notifications to the accessory-mode menu helper."""
+        self._macos_menu_bridge = bridge
+
     def notify_dashboard_closed(self) -> None:
         """Show the tray notice that the app is still running."""
         if self._dashboard_close_notice_shown:
@@ -1127,6 +1032,9 @@ class SystemTray:
         self._dashboard_close_notice_shown = True
         title = APP_NAME
         message = tr('tray.dashboard_closed_notice')
+        if sys.platform == 'darwin' and self._macos_menu_bridge is not None:
+            self._macos_menu_bridge.queue_notification(title, message)
+            return
         icon_path = get_icon_path()
 
         if sys.platform.startswith('linux') and _is_xfce_desktop():
@@ -1193,7 +1101,9 @@ class SystemTray:
         icon_path: Path | None,
         app_id: str,
     ) -> None:
-        notify = importlib.import_module('win11toast').notify
+        # The win11toast package is only installed on Windows and, unlike winreg, has no stub,
+        # so a static import would fail type checking on other platforms
+        notify = importlib.import_module('win11toast').notify  # ruff: ignore[banned-api]
         notify(
             title=title,
             body=message,
@@ -1277,8 +1187,6 @@ class SystemTray:
         msg_box.setText(tr('ui.tray.discord_invite_copied_2'))
         msg_box.setInformativeText(tr('ui.tray.https_value', value0=app_discord()))
         msg_box.setIcon(QMessageBox.Icon.Information)
-        if icon_path := get_icon_path():
-            msg_box.setWindowIcon(QIcon(str(icon_path)))
         msg_box.exec()
 
     def _open_kofi(self) -> None:
@@ -1294,7 +1202,7 @@ class SystemTray:
         """
         lifecycle = self.roblox_monitor.env_lifecycle if self.roblox_monitor is not None else None
         preserve_player = bool(
-            self.config_manager.proxy_mode == 'env'
+            self.app_config.settings.proxy_mode is ProxyMode.ENV
             and lifecycle is not None
             and lifecycle.owns_player
             and self.roblox_monitor is not None
@@ -1302,9 +1210,12 @@ class SystemTray:
         )
         requires_admin = bool(
             sys.platform == 'win32'
-            and self.config_manager.proxy_mode != 'env'
+            and self.app_config.settings.proxy_mode is not ProxyMode.ENV
             and not _app_is_admin()
         )
+
+        # The new process reads the settings file, so pending changes go first
+        self.app_config.file.flush()
         try:
             restarted = restart_fleasion_normally(
                 preserve_env_proxy_player=preserve_player,
@@ -1369,11 +1280,7 @@ class SystemTray:
             return
         if preserve_roblox:
             lifecycle.preserve_owned_player_for_restart()
-        elif force_close_roblox or getattr(
-            getattr(self, 'config_manager', None),
-            'close_env_proxy_roblox_on_exit',
-            True,
-        ):
+        elif force_close_roblox or self.app_config.settings.close_env_proxy_roblox_on_exit:
             lifecycle.close_owned_player_for_exit()
         else:
             lifecycle.cancel()

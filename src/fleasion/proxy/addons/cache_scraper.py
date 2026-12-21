@@ -6,48 +6,50 @@ everything runs in the same process.
 """
 
 import base64
-import binascii
 import contextlib
-import gzip
 import hashlib
 import http.client
-import importlib
 import logging
 import re
 import socket
 import ssl
-import struct
-import zlib
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
+from enum import StrEnum
+from http import HTTPMethod
 from threading import Lock
 from typing import (
     TYPE_CHECKING,
     ClassVar,
     Literal,
     NotRequired,
-    Protocol,
     TypedDict,
     cast,
     overload,
 )
 from urllib.parse import urlparse
 
-import zstandard
-from defusedxml import ElementTree as DefusedElementTree
-from defusedxml.common import DefusedXmlException
+lazy from libfleasion.asset import AssetKind, classify
 
-from fleasion.proxy.asset_delivery import batch_response_locations
+from fleasion.proxy.assets.delivery import batch_response_locations
+from fleasion.proxy.assets.texpack_slots import (
+    SLOT_NAMES,
+    decode_selected_slot_quality,
+    request_slot_map,
+)
 from fleasion.utils import format_count, log_buffer
-from fleasion.utils.json_types import (
+from fleasion.utils.formats.json_types import (
     ObjectDict,
-    is_object_dict,
     is_object_list,
     require_object_dict,
     require_object_list,
 )
+from fleasion.utils.net.http import shared_ssl_context
+from fleasion.utils.roblox.creator_types import CreatorType
+lazy from fleasion.utils.roblox import auth as roblox_auth
+lazy from libfleasion import compression, texture
 
 try:
     import orjson
@@ -77,7 +79,6 @@ class CacheLogEntry(TypedDict):
 
 
 type AssetId = int | str
-type BuildType = int | str
 
 
 def _first_cached_sibling(
@@ -100,11 +101,24 @@ def _best_effort[T](
 ) -> T:
     try:
         return action()
-    except Exception as exc:  # ruff: ignore[blind-except]
+    except Exception as exc:  # ruff: ignore[blind-except] - This helper exists to isolate failures
         log_buffer.log(category, f'{failure_prefix}: {exc}')
         if on_error is not None:
             on_error(exc)
         return fallback
+
+
+class _CanonicalWrite(StrEnum):
+    """Why a TexturePack slot's canonical KTX2 was written."""
+
+    CREATED = 'created'
+    """No canonical file existed yet."""
+
+    UPGRADED = 'upgraded'
+    """A higher resolution or quality replaced it."""
+
+    REPLACED = 'replaced'
+    """The same resolution with different bytes replaced it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,72 +154,12 @@ class _CreatorPlaceScanState:
     seen: set[int]
 
 
-class _KtxConverterModule(Protocol):
-    def convert(self, data: bytes) -> bytes | None: ...
-
-
-class _RobloxAuthModule(Protocol):
-    def get_roblosecurity(self) -> str | None: ...
-    def wait_for_roblosecurity(self) -> str | None: ...
-
-
-def _ktx_converter_module() -> _KtxConverterModule:
-    return cast(
-        '_KtxConverterModule',
-        importlib.import_module('fleasion.cache.tools.ktx_to_png'),
-    )
-
-
-def _roblox_auth_module() -> _RobloxAuthModule:
-    return cast('_RobloxAuthModule', importlib.import_module('fleasion.utils.roblox_auth'))
-
-
-_TEXPACK_SLOT_NAMES = {
-    0: 'Color',
-    1: 'Normal',
-    2: 'ORM',
-}
-_TEXPACK_GLOBAL_INDEX_BY_TAG = {
-    'color': 0,
-    'albedo': 0,
-    'diffuse': 0,
-    'basecolor': 0,
-    'normal': 1,
-    'normalmap': 1,
-    'bumpmap': 1,
-    'metalness': 2,
-    'orm': 2,
-    'roughness': 3,
-    'emissive': 4,
-    'emissivemap': 4,
-    'height': 5,
-    'displacement': 5,
-    'heightmap': 5,
-}
-_TEXPACK_CHANNEL_BY_TAG: dict[str, str | None] = {
-    'color': None,
-    'albedo': None,
-    'diffuse': None,
-    'basecolor': None,
-    'normal': None,
-    'normalmap': None,
-    'bumpmap': None,
-    'orm': None,
-    'metalness': 'metalness',
-    'roughness': 'roughness',
-    'emissive': 'emissive',
-    'emissivemap': 'emissive',
-    'height': 'height',
-    'displacement': 'height',
-    'heightmap': 'height',
-}
-
-
 if TYPE_CHECKING:
     from fleasion.cache.cache_manager import (
         CacheManager,
     )
-    from fleasion.proxy.upstream import HttpProxyConfig
+    from fleasion.proxy.transport.upstream import HttpProxyConfig
+    from fleasion.utils.formats.json_types import JsonArray
 
 
 def _int_value(value: object) -> int:
@@ -215,321 +169,19 @@ def _int_value(value: object) -> int:
     return int(value)
 
 
-def _b64decode_padded(value: object) -> bytes:
-    raw = str(value).encode('ascii', errors='ignore')
-    raw += b'=' * (-len(raw) % 4)
-    return base64.urlsafe_b64decode(raw)
-
-
-def _normalized_build_type(value: object) -> BuildType | None:
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    text = str(value).strip()
-    if not text:
-        return None
-    if text.isdigit():
-        try:
-            return int(text)
-        except ValueError:
-            pass
-    return ''.join(ch for ch in text.lower() if ch.isalnum())
-
-
-def _texpack_slot_from_build_type(value: object) -> int | None:
-    normalized = _normalized_build_type(value)
-    if isinstance(normalized, int):
-        return normalized if 0 <= normalized <= 2 else None
-    if not isinstance(normalized, str) or not normalized:
-        return None
-    if any(token in normalized for token in ('color', 'albedo', 'diffuse', 'basecolor')):
-        return 0
-    if any(token in normalized for token in ('normal', 'bump')):
-        return 1
-    if normalized == 'orm' or any(
-        token in normalized for token in ('metal', 'rough', 'emiss', 'height', 'displace')
-    ):
-        return 2
-    return None
-
-
-def _texpack_slot_from_request(item: ObjectDict) -> int | None:
-    for key in (
-        'requestedBuildType',
-        'buildType',
-        'textureType',
-        'textureMap',
-        'mapType',
-        'contentType',
-    ):
-        slot = _texpack_slot_from_build_type(item.get(key))
-        if slot is not None:
-            return slot
-    return None
-
-
-def _texpack_build_key(item: ObjectDict) -> BuildType | None:
-    for key in (
-        'requestedBuildType',
-        'buildType',
-        'textureType',
-        'textureMap',
-        'mapType',
-        'contentType',
-    ):
-        value = _normalized_build_type(item.get(key))
-        if value is not None:
-            return value
-    return None
-
-
-def _normalize_asset_id(asset_id: object) -> object:
-    if isinstance(asset_id, bool):
-        return asset_id
-    if isinstance(asset_id, int):
-        return asset_id
-    if isinstance(asset_id, str) and asset_id.isdigit():
-        try:
-            return int(asset_id)
-        except ValueError:
-            return asset_id
-    return asset_id
-
-
 def creator_game_base_paths(creator_id: int, creator_type: int, limit: int) -> list[str]:
     """Return games.roblox.com paths for a creator using a Roblox-supported page size."""
-    if creator_type == 1:
+    if creator_type == CreatorType.User:
         return [
             f'/v2/users/{creator_id}/games?sortOrder=Asc&limit={limit}',
             f'/v2/users/{creator_id}/games?accessFilter=Public&sortOrder=Asc&limit={limit}',
         ]
-    if creator_type == 2:
+    if creator_type == CreatorType.Group:
         return [
             f'/v2/groups/{creator_id}/gamesV2?accessFilter=2&limit={limit}&sortOrder=Asc',
             f'/v2/groups/{creator_id}/gamesV2?accessFilter=1&limit={limit}&sortOrder=Asc',
         ]
     return []
-
-
-def _build_texpack_request_slot_map(
-    req_json: list[object], *, decoded_json: bool = False
-) -> dict[int, int]:
-    texpack_ids: set[int] = set()
-    asset_counts: dict[int, int] = {}
-    for item_value in req_json:
-        if not (isinstance(item_value, dict) if decoded_json else is_object_dict(item_value)):
-            continue
-        item = cast('ObjectDict', item_value)
-        aid = _normalize_asset_id(item.get('assetId'))
-        if not isinstance(aid, int):
-            continue
-        asset_counts[aid] = asset_counts.get(aid, 0) + 1
-        asset_type = item.get('assetTypeId')
-        asset_type_name = str(item.get('assetType', '')).lower()
-        if asset_type == 63 or asset_type_name == 'texturepack':
-            texpack_ids.add(aid)
-
-    if not texpack_ids and all(count == 1 for count in asset_counts.values()):
-        return {}
-
-    for item_value in req_json:
-        if not (isinstance(item_value, dict) if decoded_json else is_object_dict(item_value)):
-            continue
-        item = cast('ObjectDict', item_value)
-        aid = _normalize_asset_id(item.get('assetId'))
-        if not isinstance(aid, int) or aid in texpack_ids:
-            continue
-        if asset_counts.get(aid, 0) > 1 and (
-            item.get('contentRepresentationPriorityList') is not None
-            or _texpack_build_key(item) is not None
-        ):
-            texpack_ids.add(aid)
-
-    if not texpack_ids:
-        return {}
-
-    result: dict[int, int] = {}
-    build_slots: dict[int, dict[object, int]] = {}
-    next_slot: dict[int, int] = {}
-    occurrence_slot: dict[int, int] = {}
-
-    for idx, item_value in enumerate(req_json):
-        if not (isinstance(item_value, dict) if decoded_json else is_object_dict(item_value)):
-            continue
-        item = cast('ObjectDict', item_value)
-        aid = _normalize_asset_id(item.get('assetId'))
-        if not isinstance(aid, int) or aid not in texpack_ids:
-            continue
-        slot_quality = _decode_texpack_slot_quality(item)
-        slot = slot_quality[0] if slot_quality is not None else None
-        if slot is None:
-            build_key = _texpack_build_key(item)
-            if build_key is not None and asset_counts.get(aid, 0) > 1:
-                slots_for_asset = build_slots.setdefault(aid, {})
-                if build_key not in slots_for_asset:
-                    raw_slot = next_slot.get(aid, 0)
-                    slots_for_asset[build_key] = min(2, raw_slot)
-                    next_slot[aid] = raw_slot + 1
-                slot = slots_for_asset[build_key]
-            elif asset_counts.get(aid, 0) > 1:
-                raw_slot = occurrence_slot.get(aid, 0)
-                occurrence_slot[aid] = raw_slot + 1
-                slot = min(2, raw_slot)
-            else:
-                continue
-        result[idx] = slot
-
-    return result
-
-
-def _representation_matches_requested(representation: ObjectDict, requested: object) -> bool:
-    for key in (
-        'requestedBuildType',
-        'buildType',
-        'contentType',
-        'type',
-        'format',
-        'name',
-        'representationType',
-    ):
-        if _normalized_build_type(representation.get(key)) == requested:
-            return True
-    return False
-
-
-def _select_content_representation(item: ObjectDict) -> ObjectDict | None:
-    crpl = item.get('contentRepresentationPriorityList')
-    if not crpl:
-        return None
-    try:
-        decoded = _loads(_b64decode_padded(crpl))
-    except ValueError, binascii.Error:
-        return None
-    if not is_object_list(decoded) or not decoded:
-        return None
-
-    requested = _normalized_build_type(item.get('requestedBuildType'))
-    selected: object = decoded[0]
-    if requested is not None:
-        matched = next(
-            (
-                representation
-                for representation in decoded
-                if is_object_dict(representation)
-                and _representation_matches_requested(representation, requested)
-            ),
-            None,
-        )
-        if matched is not None:
-            selected = matched
-        elif isinstance(requested, int) and 0 <= requested < len(decoded):
-            selected = decoded[requested]
-
-    return selected if is_object_dict(selected) else None
-
-
-def _decode_fidelity_slot_quality(fidelity_b64: object | None) -> tuple[int, int] | None:
-    if not fidelity_b64:
-        return None
-    try:
-        fb = _b64decode_padded(fidelity_b64)
-    except ValueError, binascii.Error:
-        return None
-    if len(fb) < 2:
-        return None
-    slot = (fb[0] & 0x60) >> 5
-    if slot > 2:
-        return None
-    quality = (fb[1] & 0xC0) >> 6
-    return slot, quality
-
-
-def _decode_texpack_slot_quality(item: ObjectDict) -> tuple[int, int] | None:
-    request_slot = _texpack_slot_from_request(item)
-    if request_slot is not None:
-        return request_slot, 0
-    representation = _select_content_representation(item)
-    if not representation:
-        return None
-    return _decode_fidelity_slot_quality(representation.get('fidelity'))
-
-
-def _decode_selected_representation_slot_quality(item: ObjectDict) -> tuple[int, int] | None:
-    representation_value = item.get('contentRepresentationSpecifier')
-    if not is_object_dict(representation_value):
-        return None
-    representation = representation_value
-    return _decode_fidelity_slot_quality(representation.get('fidelity'))
-
-
-def _ktx2_kvd_value(data: bytes, requested_key: bytes) -> bytes | None:
-    if len(data) < 80 or data[:12] != b'\xabKTX 20\xbb\r\n\x1a\n':
-        return None
-    try:
-        _dfd_offset, _dfd_length, kvd_offset, kvd_length, _sgd_offset, _sgd_length = (
-            struct.unpack_from('<IIIIQQ', data, 48)
-        )
-    except struct.error:
-        return None
-    if kvd_offset < 80 or kvd_length <= 0 or kvd_offset + kvd_length > len(data):
-        return None
-
-    position = kvd_offset
-    end = kvd_offset + kvd_length
-    while position + 4 <= end:
-        try:
-            entry_length = struct.unpack_from('<I', data, position)[0]
-        except struct.error:
-            break
-        position += 4
-        if entry_length <= 0 or position + entry_length > end:
-            break
-        entry = data[position : position + entry_length]
-        position += entry_length
-        position += (-position) % 4
-        if b'\x00' not in entry:
-            continue
-        key, value = entry.split(b'\x00', 1)
-        if key == requested_key:
-            return value
-    return None
-
-
-def _ktx2_pack_index(data: bytes) -> int | None:
-    """Read Roblox's ``packIndex`` KVD entry from a KTX2 payload when present."""
-    value = _ktx2_kvd_value(data, b'packIndex')
-    if value is None:
-        return None
-    try:
-        return int(value.rstrip(b'\x00').decode('ascii'))
-    except UnicodeDecodeError, ValueError:
-        return None
-
-
-def _texpack_xml_entries(
-    xml_content: bytes,
-) -> list[tuple[int | None, int, str | None, int]]:
-    root = DefusedElementTree.fromstring(xml_content)
-    entries: list[tuple[int | None, int, str | None, int]] = []
-    virtual_slot = 0
-    for element in root:
-        tag_lower = element.tag.lower().lstrip('{').split('}')[-1]
-        global_index = _TEXPACK_GLOBAL_INDEX_BY_TAG.get(tag_lower)
-        if global_index is None:
-            continue
-        text = (element.text or '').strip()
-        sub_id = int(text) if text.isdigit() and int(text) != 0 else None
-        entries.append(
-            (
-                sub_id,
-                global_index,
-                _TEXPACK_CHANNEL_BY_TAG.get(tag_lower),
-                virtual_slot,
-            )
-        )
-        virtual_slot += 1
-    return entries
 
 
 def _texpack_lookup_file():  # noqa: ANN202 - Path, imported lazily
@@ -539,7 +191,7 @@ def _texpack_lookup_file():  # noqa: ANN202 - Path, imported lazily
 
 
 def _load_texpack_lookup() -> dict[int, tuple[int, int]]:
-    """Sub-asset -> (pack, slot) mappings learned in earlier runs."""
+    """Sub-asset -> (pack, slot) mappings learned in earlier runs (MVSDsion)."""
     try:
         data = _loads(_texpack_lookup_file().read_bytes())
     except (OSError, ValueError):
@@ -586,8 +238,8 @@ class CacheScraper:
         # Populated when a TexturePack XML is successfully fetched and cached.
         # Lets the replacer resolve a sub-asset ID directly to the correct
         # texture slot without the user needing to know the parent pack ID.
-        # Kept on disk: a pack's layout is only learned when Roblox first loads
-        # it, which is too late to replace that load
+        # MVSDsion keeps it on disk: a pack's layout is only learned when Roblox
+        # first loads it, which is too late to replace that load
         self._texpack_subasset_lookup: dict[int, tuple[int, int]] = _load_texpack_lookup()
 
         # Per-slot raw KTX2 store for research/export.  One CDN URL may be
@@ -602,7 +254,7 @@ class CacheScraper:
         # Values: 'metalness' | 'roughness' | 'emissive' | 'height'
         self._texpack_vslot_channel: dict[tuple[int, int], str] = {}
         # Tracks which TexturePack parent IDs have had their XML pre-fetched
-        # (or attempted) to avoid redundant API calls from precheck_replacements.
+        # (or attempted) to avoid redundant API calls from the replacement precheck.
         self._texpack_layout_fetched: set[int] = set()
 
         # Background thread pool for API conversion (KTX->PNG etc.)
@@ -689,7 +341,9 @@ class CacheScraper:
         # re-fetch the CDN URL, so we must copy the content ourselves.
         to_copy: list[tuple[AssetId, AssetId, int, str]] = []  # source, dest, type, URL
         # Both supported JSON decoders produce dictionaries with string keys
-        texpack_request_slots = _build_texpack_request_slot_map(req_items, decoded_json=True)
+        texpack_request_slots = request_slot_map(
+            cast('JsonArray', req_items), infer_repeated_assets=True
+        )
 
         with self._lock:
             generation = self._work_generation
@@ -739,7 +393,7 @@ class CacheScraper:
                     # be written under the wrong slot name.
                     if asset_type == 63:
                         request_slot = texpack_request_slots.get(idx)
-                        selected_quality = _decode_selected_representation_slot_quality(res_item)
+                        selected_quality = decode_selected_slot_quality(res_item)
                         if request_slot is not None:
                             slot_quality = (
                                 request_slot,
@@ -871,26 +525,17 @@ class CacheScraper:
         # The CDN often serves assets gzip-wrapped regardless of type.
         # We must look at the inner bytes to avoid misidentifying a mesh
         # as an Image or TexturePack (which causes preview failures).
-        inner = body
-        if body[:2] == b'\x1f\x8b':
-            try:
-                inner = gzip.decompress(body)
-            except OSError, EOFError, zlib.error:
-                inner = body
-        elif body[:4] == b'\x28\xb5\x2f\xfd':
-            try:
-                inner = zstandard.ZstdDecompressor().decompress(
-                    body, max_output_size=64 * 1024 * 1024
-                )
-            except zstandard.ZstdError:
-                inner = body
+        try:
+            inner = compression.unwrap(body, max_size=64 * 1024 * 1024)
+        except compression.DecompressionError:
+            inner = body
+        inner_kind = classify(inner)
 
         # For TexturePack slots: archive the exact raw response under every
         # logical parent/slot association for this CDN URL.  The persistent
         # archive keeps all Roblox mip packs; a separate canonical slot file is
         # maintained only for callers that need the largest captured level 0.
-        ktx_magic = (b'\xabKTX 20\xbb', b'\xabKTX 11\xbb')
-        if tp_slot_metas_early and inner[:8] in ktx_magic:
+        if tp_slot_metas_early and inner_kind.is_texture:
             for tp_id, tp_slot, tp_qual in tp_slot_metas_early:
                 self._submit_background(
                     self._store_texpack_slot_ktx2_async,
@@ -903,9 +548,7 @@ class CacheScraper:
 
         # Store / convert for every original asset ID that shares this CDN URL
         for asset_id, asset_type in pending:
-            needs_conversion = (
-                asset_type in {1, 13} and inner[:8] in {b'\xabKTX 20\xbb', b'\xabKTX 11\xbb'}
-            ) or asset_type == 63
+            needs_conversion = (asset_type in {1, 13} and inner_kind.is_texture) or asset_type == 63
 
             if needs_conversion:
                 self._submit_background(
@@ -1041,19 +684,14 @@ class CacheScraper:
 
     @staticmethod
     def _decode_http_body(data: bytes, content_encoding: str) -> bytes:
-        if content_encoding == 'gzip' and data:
-            try:
-                return gzip.decompress(data)
-            except OSError, EOFError, zlib.error:
-                return data
-        if data[:4] == b'\x28\xb5\x2f\xfd':
-            try:
-                return zstandard.ZstdDecompressor().decompress(
-                    data, max_output_size=32 * 1024 * 1024
-                )
-            except zstandard.ZstdError:
-                return data
-        return data
+        # A gzip body only counts as compressed when the response says so
+        wrapped = classify(data, unwrap=False)
+        if not (content_encoding == 'gzip' or wrapped == AssetKind.ZSTD):
+            return data
+        try:
+            return compression.unwrap(data, max_size=32 * 1024 * 1024)
+        except compression.DecompressionError:
+            return data
 
     @classmethod
     def _request_https_once(
@@ -1079,7 +717,7 @@ class CacheScraper:
             }
             if extra_headers:
                 headers.update(extra_headers)
-            conn.request('GET', path, headers=headers)
+            conn.request(HTTPMethod.GET, path, headers=headers)
             response = conn.getresponse()
             status = response.status
             location = response.headers.get('Location', '')
@@ -1141,7 +779,7 @@ class CacheScraper:
         because Python's requests library sends gzip/deflate Accept-Encoding by
         default, never zstd.
         """
-        ctx = ssl.create_default_context()
+        ctx = shared_ssl_context()
 
         cur_hostname = hostname
         cur_path = path
@@ -1484,10 +1122,8 @@ class CacheScraper:
         if request.asset_type not in {1, 13} or not request.inner_content:
             return False
         try:
-            png_bytes = _ktx_converter_module().convert(request.inner_content)
-        except ImportError, OSError, ValueError:
-            return False
-        if not png_bytes or png_bytes[:4] != b'\x89PNG':
+            png_bytes = texture.ktx_to_png(request.inner_content)
+        except texture.TextureError:
             return False
 
         request.metadata['content_length'] = len(png_bytes)
@@ -1505,9 +1141,10 @@ class CacheScraper:
 
     @staticmethod
     def _api_conversion_description(asset_type: int, content: bytes) -> str | None:
-        if asset_type in {1, 13} and content[:4] == b'\x89PNG':
+        kind = classify(content)
+        if asset_type in {1, 13} and kind == AssetKind.PNG:
             return 'PNG'
-        if asset_type == 63 and b'<roblox>' in content[:100]:
+        if asset_type == 63 and kind == AssetKind.TEXTURE_PACK:
             return 'XML'
         return None
 
@@ -1613,6 +1250,11 @@ class CacheScraper:
             on_error=restore_original,
         )
 
+    @property
+    def texpack_subasset_lookup(self) -> dict[int, tuple[int, int]]:
+        """TexturePack map asset IDs to their pack ID and Fleasion global index."""
+        return self._texpack_subasset_lookup
+
     def _populate_texpack_subasset_lookup(
         self, parent_id: int, xml_content: bytes, generation: int | None = None
     ) -> None:
@@ -1631,19 +1273,15 @@ class CacheScraper:
         the asset's XML structure.
         """
         try:
-            entries = _texpack_xml_entries(xml_content)
-        except (
-            AttributeError,
-            DefusedElementTree.ParseError,
-            DefusedXmlException,
-            TypeError,
-            ValueError,
-        ) as exc:
+            pack = texture.TexturePack.read(xml_content)
+        except (OSError, texture.TextureError) as exc:
             log_buffer.log('Cache', f'TexturePack {parent_id} sub-asset parse error: {exc}')
             return
 
         added = 0
-        for sub_id, global_index, channel, virtual_slot in entries:
+        for entry in pack.entries:
+            sub_id, global_index, virtual_slot = entry.asset_id, entry.map.index, entry.slot
+            channel = str(entry.map) if entry.is_channel else None
             if sub_id is not None:
                 with self._lock:
                     if generation is not None and generation != self._work_generation:
@@ -1666,11 +1304,12 @@ class CacheScraper:
 
     @staticmethod
     def _ktx2_resolution_rank(header: bytes) -> tuple[int, int, int, int]:
-        """Return KTX2 resolution precedence from only the first 28 bytes."""
-        if len(header) < 28 or header[:12] != b'\xabKTX 20\xbb\r\n\x1a\n':
+        """Return KTX2 resolution precedence from only its 80-byte header."""
+        try:
+            info = texture.Ktx2Info.read(header)
+        except texture.TextureError:
             return (-1, -1, -1, -1)
-        width, height = struct.unpack_from('<II', header, 20)
-        return width * height, max(width, height), width, height
+        return info.width * info.height, max(info.width, info.height), info.width, info.height
 
     def _store_texpack_slot_ktx2_unchecked(
         self,
@@ -1680,15 +1319,16 @@ class CacheScraper:
         ktx2_bytes: bytes,
         generation: int | None = None,
     ) -> None:
-        if len(ktx2_bytes) < 80 or ktx2_bytes[:12] != b'\xabKTX 20\xbb\r\n\x1a\n':
+        try:
+            info = texture.Ktx2Info.read(ktx2_bytes)
+        except texture.TextureError:
             log_buffer.log(
                 'TexPackSlot',
                 f'Ignoring non-KTX2 slot payload for {parent_id} slot{slot}',
             )
             return
 
-        new_w, new_h = struct.unpack_from('<II', ktx2_bytes, 20)
-        level_count = struct.unpack_from('<I', ktx2_bytes, 40)[0]
+        new_w, new_h, level_count = info.width, info.height, info.level_count
         if new_w <= 0 or new_h <= 0:
             log_buffer.log(
                 'TexPackSlot',
@@ -1696,7 +1336,7 @@ class CacheScraper:
             )
             return
 
-        pack_index = _ktx2_pack_index(ktx2_bytes)
+        pack_index = info.pack_index
         digest = hashlib.sha256(ktx2_bytes).hexdigest()
         pack_path = self.cache_manager.get_texturepack_slot_pack_path(
             parent_id,
@@ -1714,7 +1354,7 @@ class CacheScraper:
         # simultaneous 1024/512 responses could both observe "no canonical"
         # and let the smaller response win the final write by racing later.
         archived_pack = False
-        canonical_action: tuple[str, int, int] | None = None
+        canonical_action: tuple[_CanonicalWrite, int, int] | None = None
         new_rank = (new_w * new_h, max(new_w, new_h), new_w, new_h)
         with self._lock:
             if generation is not None and generation != self._work_generation:
@@ -1729,7 +1369,7 @@ class CacheScraper:
             if slot_path.exists():
                 try:
                     with slot_path.open('rb') as canonical:
-                        header = canonical.read(28)
+                        header = canonical.read(80)
                         existing_rank = self._ktx2_resolution_rank(header)
                         # Keep exact byte comparison for same-resolution packs
                         # but avoid reading the entire KTX2 on upgrades/downgrades
@@ -1741,11 +1381,19 @@ class CacheScraper:
 
             if (existing is None or existing_rank <= new_rank) and existing != ktx2_bytes:
                 if existing is None:
-                    canonical_action = ('created', 0, 0)
+                    canonical_action = (_CanonicalWrite.CREATED, 0, 0)
                 elif existing_rank < new_rank:
-                    canonical_action = ('upgraded', existing_rank[2], existing_rank[3])
+                    canonical_action = (
+                        _CanonicalWrite.UPGRADED,
+                        existing_rank[2],
+                        existing_rank[3],
+                    )
                 else:
-                    canonical_action = ('replaced', existing_rank[2], existing_rank[3])
+                    canonical_action = (
+                        _CanonicalWrite.REPLACED,
+                        existing_rank[2],
+                        existing_rank[3],
+                    )
                 slot_path.write_bytes(ktx2_bytes)
 
         if archived_pack:
@@ -1758,20 +1406,20 @@ class CacheScraper:
 
         if canonical_action is not None:
             action, old_w, old_h = canonical_action
-            if action == 'upgraded':
+            if action is _CanonicalWrite.UPGRADED:
                 log_buffer.log(
                     'TexPackSlot',
                     f'Upgrading canonical {parent_id} slot{slot}: '
                     f'{old_w}x{old_h} -> {new_w}x{new_h}',
                 )
-            elif action == 'replaced':
+            elif action is _CanonicalWrite.REPLACED:
                 log_buffer.log(
                     'TexPackSlot',
                     f'Replacing equal-resolution canonical {parent_id} slot{slot}: '
                     f'{new_w}x{new_h}, bytes changed',
                 )
 
-            slot_name = _TEXPACK_SLOT_NAMES.get(slot, f'slot{slot}')
+            slot_name = SLOT_NAMES.get(slot, f'slot{slot}')
             log_buffer.log(
                 'TexPackSlot',
                 f'Canonical {slot_name} {new_w}x{new_h} for pack {parent_id} '
@@ -1811,7 +1459,7 @@ class CacheScraper:
     def prefetch_texpack_layout(self, parent_id: int) -> None:
         """Fetch and parse TexturePack XML to populate _texpack_vslot_channel.
 
-        Called by TextureStripper.precheck_replacements at proxy startup for
+        Called by ReplacementPrecheck.run at proxy startup for
         packs that have VS≥2 local overrides configured, ensuring the ORM
         channel mapping is ready before the first batch request arrives.
         No-op if the pack has already been fetched or attempted.
@@ -2019,7 +1667,6 @@ class CacheScraper:
         return self._get_roblosecurity(wait=wait)
 
     def _get_roblosecurity(self, *, wait: bool = False) -> str | None:
-        roblox_auth = _roblox_auth_module()
         if wait:
             return roblox_auth.wait_for_roblosecurity()
         return roblox_auth.get_roblosecurity()

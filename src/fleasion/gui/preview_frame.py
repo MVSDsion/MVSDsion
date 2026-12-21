@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRadialGradient
 from PySide6.QtWidgets import QWidget
 
 from .motion import SHIMMER, Tween, mix_rgba, shimmer_phase
@@ -22,6 +22,69 @@ def _border_color(widget: QWidget, *, active: float) -> QColor:
     return mix_rgba(idle, widget.palette().color(QPalette.ColorRole.Highlight), active)
 
 
+def preview_tint(palette: QPalette) -> QColor:
+    """Preview backdrop: the window colour, a touch lighter, with a hint of the theme accent."""
+    base = QColor(palette.color(QPalette.ColorRole.Window)).lighter(110)
+    return mix_rgba(base, palette.color(QPalette.ColorRole.Highlight), 0.08)
+
+
+def paint_glass_backdrop(painter: QPainter, rect: QRectF, palette: QPalette) -> None:
+    """A glass pane behind the gun: faint accent body, a bright sheen from the top-left,
+    a soft diagonal reflection band and a little depth toward the bottom-right."""
+    tint = preview_tint(palette)
+    body = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    body.setColorAt(0.0, tint.lighter(118))
+    body.setColorAt(0.55, tint)
+    body.setColorAt(1.0, tint.darker(122))
+    painter.fillRect(rect, body)
+    # Light falling in from the top-left corner
+    glow = QRadialGradient(rect.topLeft() + QPointF(rect.width() * 0.18, rect.height() * 0.05), rect.width() * 0.75)
+    glow.setColorAt(0.0, QColor(255, 255, 255, 46))
+    glow.setColorAt(0.5, QColor(255, 255, 255, 12))
+    glow.setColorAt(1.0, QColor(255, 255, 255, 0))
+    painter.fillRect(rect, glow)
+    # Diagonal reflection band across the pane
+    band = QLinearGradient(rect.topLeft(), QPointF(rect.left() + rect.width() * 0.75, rect.bottom()))
+    band.setColorAt(0.30, QColor(255, 255, 255, 0))
+    band.setColorAt(0.42, QColor(255, 255, 255, 22))
+    band.setColorAt(0.50, QColor(255, 255, 255, 0))
+    painter.fillRect(rect, band)
+    # Thin bright edge along the top, like light catching the glass
+    edge = QLinearGradient(rect.topLeft(), QPointF(rect.left(), rect.top() + rect.height() * 0.12))
+    edge.setColorAt(0.0, QColor(255, 255, 255, 34))
+    edge.setColorAt(1.0, QColor(255, 255, 255, 0))
+    painter.fillRect(rect, edge)
+
+
+_GLASS_CACHE: dict[tuple[int, int], object] = {}
+
+
+def _glass_picture(palette: QPalette) -> object:
+    """The glass pane as an RGBA float array for the 3D view's background (cached per colours)."""
+    import numpy as np
+    from PySide6.QtGui import QImage
+
+    key = (palette.color(QPalette.ColorRole.Window).rgb(), palette.color(QPalette.ColorRole.Highlight).rgb())
+    cached = _GLASS_CACHE.get(key)
+    if cached is None:
+        image = QImage(640, 400, QImage.Format.Format_RGBA8888)
+        painter = QPainter(image)
+        paint_glass_backdrop(painter, QRectF(0, 0, 640, 400), palette)
+        painter.end()
+        pixels = np.frombuffer(image.constBits(), dtype=np.uint8).reshape(400, image.bytesPerLine() // 4, 4)[:, :640]
+        cached = pixels.astype(np.float32) / 255.0
+        _GLASS_CACHE[key] = cached
+    return cached
+
+
+def studio_background(manager: object, category: str, palette: QPalette) -> tuple[tuple, tuple, object]:
+    """The studio's backdrop; an unset (all black, no picture) one becomes the accent glass pane."""
+    top, bottom, picture = manager.background(category)  # type: ignore[attr-defined]
+    if picture is None and top == bottom == (0.0, 0.0, 0.0):
+        picture = _glass_picture(palette)
+    return top, bottom, picture
+
+
 def _blurred_fill(scaled: QPixmap, size: QSize) -> QPixmap:
     """Fill around a fitted picture by stretching its outermost pixel rows/columns.
 
@@ -29,7 +92,7 @@ def _blurred_fill(scaled: QPixmap, size: QSize) -> QPixmap:
     are no letterbox bars and no smeared copy of the gun.
     """
     result = QPixmap(size)
-    result.fill(Qt.GlobalColor.black)
+    result.fill(Qt.GlobalColor.transparent)  # the frame's tint shows where the picture has none
     x = (size.width() - scaled.width()) // 2
     y = (size.height() - scaled.height()) // 2
     w, h = scaled.width(), scaled.height()
@@ -52,6 +115,8 @@ def _frame_path(rect: QRectF, radius: float) -> QPainterPath:
 
 class PreviewFrame(QWidget):
     """Picture (fit inside), rounded corners and a crisp border; ``on_click`` opens something."""
+
+    _glass_surface = True  # lit by the shared interactive glass light
 
     def __init__(self, parent: QWidget | None = None, *, radius: float = _RADIUS) -> None:
         super().__init__(parent)
@@ -120,7 +185,10 @@ class PreviewFrame(QWidget):
         inset = width / 2
         rect = QRectF(self.rect()).adjusted(inset, inset, -inset, -inset)
         path = _frame_path(rect, self._radius)
-        painter.fillPath(path, self.palette().color(QPalette.ColorRole.Base))
+        painter.save()
+        painter.setClipPath(path)
+        paint_glass_backdrop(painter, rect, self.palette())
+        painter.restore()
         painter.save()
         painter.setClipPath(path)
         if self._pixmap is not None:
@@ -145,6 +213,11 @@ class PreviewFrame(QWidget):
                 self._paint_shimmer(painter)
             painter.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._text)
+        from .glass_light import existing_light
+
+        lit = existing_light(self)
+        if lit is not None:
+            lit.paint_specular(painter, path, rect, 0.9)
         painter.restore()
         painter.setPen(QPen(_border_color(self, active=glow), width))
         painter.drawPath(path)

@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .glass_light import existing_light
 from .motion import Tween, mix_rgba, paint_glass
 from .theme import ThemeManager
 
@@ -155,6 +156,11 @@ class CardFrame(QFrame):
     active = False
     LIFT = 3  # px an expressive card rises while hovered
 
+    @property
+    def _glass_surface(self) -> bool:
+        # Skin/studio cards and toasts take part in the shared interactive glass light
+        return self.expressive
+
     def _motion(self) -> tuple[Tween, Tween, Tween]:
         """Hover, active and flash tweens, created on first use so idle cards stay cheap."""
         tweens = getattr(self, '_tweens', None)
@@ -191,7 +197,6 @@ class CardFrame(QFrame):
         super().enterEvent(event)  # pyright: ignore[reportArgumentType]
         if self.hover_highlight:
             self._hovered = True
-            self.setMouseTracking(True)  # the glass light follows the cursor
             self._hover_to(1.0)
 
     def leaveEvent(self, a0: object) -> None:  # noqa: N802
@@ -234,7 +239,7 @@ class CardFrame(QFrame):
         path.addRoundedRect(rect, 14.0, 14.0)
         # Translucent glass surface over a light tint of the panel colour
         surface = QColor(colors.section_background)
-        surface.setAlpha(150)
+        surface.setAlpha(95)  # frosted: mostly see-through
         painter.fillPath(path, surface)
         if flash > 0.0:
             tint = QColor(accent)
@@ -242,18 +247,21 @@ class CardFrame(QFrame):
             painter.fillPath(path, tint)
         # Enabled: the rim leans a little toward the accent (subtle, no glow)
         rim = mix_rgba(QColor(255, 255, 255), accent, 0.7) if active > 0.5 else None
+        lit = existing_light(self)
         paint_glass(
-            painter, path, rect, self.palette(), light=hover, sheen=getattr(self, '_sheen', (0.5, 0.0)), rim=rim, body=0.8
+            painter,
+            path,
+            rect,
+            self.palette(),
+            light=lit.hover if lit else 0.0,
+            sheen=(lit.x, lit.y) if lit else (0.5, 0.0),
+            rim=rim,
+            body=1.35,
         )
+        if lit is not None:
+            lit.paint_pulses(painter, path, rect, 0.8)
         painter.end()
 
-    def mouseMoveEvent(self, a0: object) -> None:  # noqa: N802
-        super().mouseMoveEvent(a0)  # pyright: ignore[reportArgumentType]
-        if self.expressive and self.hover_highlight and a0 is not None:
-            # The glass light follows the cursor across the card
-            pos = a0.position()  # pyright: ignore[reportAttributeAccessIssue]
-            self._sheen = (pos.x() / max(1, self.width()), pos.y() / max(1, self.height()))
-            self.update()
 
 
 class CardGrid(QWidget):

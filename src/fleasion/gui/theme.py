@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Final
+
+lazy from . import glass
+lazy from .glass.state import state
+lazy from .glass.style import glass_colors
 
 if sys.platform == 'win32':
     import winreg
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QColor, QPalette, QPixmapCache
 from PySide6.QtWidgets import QApplication, QColorDialog, QStyle, QWidget
 
-from fleasion.appearance import DEFAULT_ACCENT, accent_name, color_mode
+from fleasion.appearance import DEFAULT_ACCENT, accent_name, appearance_style, color_mode
 from fleasion.appearance.colors import apply_accent, luminance
 from fleasion.appearance.palettes import (
     ThemeColors,
@@ -22,7 +26,7 @@ from fleasion.appearance.palettes import (
     to_qpalette,
 )
 from fleasion.localization import tr
-from fleasion.widgets.style import LayoutStyle
+from fleasion.widgets.style import ButtonOrderStyle, LayoutStyle
 
 from .appearance_events import AppearanceEvents
 
@@ -30,7 +34,8 @@ if TYPE_CHECKING:
     from typing import Literal
 
     from fleasion.appearance import AppearanceStyle, ColorMode
-    from fleasion.config.manager import ConfigManager
+    from fleasion.config.models import Subscription
+    from fleasion.config.settings import Settings
 
 
 @dataclass(frozen=True)
@@ -67,6 +72,10 @@ def _windows_apps_use_light_theme() -> bool | None:
         return None
 
 
+APPEARANCE_FIELDS: Final = ('appearance_style', 'color_mode', 'accent_color')
+"""The settings the applied appearance is made from."""
+
+
 class ThemeManager:
     """Manages application theme."""
 
@@ -83,6 +92,7 @@ class ThemeManager:
     _theme_accent: ClassVar[QColor | None] = None
     _applying: ClassVar[bool] = False
     _events: ClassVar[AppearanceEvents | None] = None
+    _subscription: ClassVar[Subscription | None] = None
 
     @staticmethod
     def _widget_style_name(app: QApplication) -> str:
@@ -96,16 +106,13 @@ class ThemeManager:
 
     @staticmethod
     def ensure_widget_style(app: QApplication, name: str) -> None:
+        fusion = name.casefold() == 'fusion'
         if ThemeManager._widget_style_name(app).casefold() == name.casefold():
             current = app.style()
-            if name.casefold() != 'fusion' or isinstance(current, LayoutStyle):
+            wanted = LayoutStyle if fusion else ButtonOrderStyle
+            if isinstance(current, wanted) or current.findChild(wanted) is not None:
                 return
-            if current.findChild(LayoutStyle) is not None:
-                return
-        if name.casefold() == 'fusion':
-            app.setStyle(LayoutStyle())
-        else:
-            app.setStyle(name)
+        app.setStyle(LayoutStyle() if fusion else ButtonOrderStyle(name))
 
     @staticmethod
     def events() -> AppearanceEvents:
@@ -118,34 +125,41 @@ class ThemeManager:
         return ThemeManager._events
 
     @staticmethod
-    def apply_from_config(config: ConfigManager) -> None:
-        from . import glass
+    def follow(settings: Settings) -> None:
+        """Apply the saved appearance now, and again whenever one of its settings changes."""
+        glass.theme.configure(settings)
 
-        glass.theme.configure(config)
-        ThemeManager.apply_appearance(
-            config.appearance_style, config.color_mode, config.accent_color
+        def apply() -> None:
+            ThemeManager.apply_appearance(
+                settings.appearance_style, settings.color_mode, settings.accent_color
+            )
+
+        # Only one settings object drives the appearance at a time
+        if ThemeManager._subscription is not None:
+            ThemeManager._subscription.cancel()
+        ThemeManager._subscription = settings.follow(
+            QApplication.instance(), *APPEARANCE_FIELDS, slot=apply
         )
+        apply()
 
     @staticmethod
     def set_preference(
-        config: ConfigManager, preference: Literal['style', 'color_mode', 'accent'], value: str
+        settings: Settings, preference: Literal['style', 'color_mode', 'accent'], value: str
     ) -> None:
-        from fleasion.appearance import appearance_style, color_mode
-
         if preference == 'style':
             style = appearance_style(value)
-            if config.appearance_style == style:
+            if settings.appearance_style == style:
                 return
-            config.appearance_style = style
+            settings.appearance_style = style
         elif preference == 'color_mode':
             mode = color_mode(value)
-            if config.color_mode == mode:
+            if settings.color_mode == mode:
                 return
-            config.color_mode = mode
+            settings.color_mode = mode
         else:
             if value == 'Custom':
                 picked = QColorDialog.getColor(
-                    QColor(config.custom_accent_color),
+                    QColor(settings.custom_accent_color),
                     QApplication.activeWindow(),
                     tr('settings.appearance.accent'),
                 )
@@ -154,17 +168,14 @@ class ThemeManager:
                 value = picked.name()
             resolved = accent_name(value)
             if resolved.startswith('#'):
-                config.custom_accent_color = resolved
-            if config.accent_color == resolved:
+                settings.custom_accent_color = resolved
+            if settings.accent_color == resolved:
                 return
-            config.accent_color = resolved
-        ThemeManager.apply_from_config(config)
+            settings.accent_color = resolved
 
     @staticmethod
     def apply_theme(theme: str) -> None:
         """Apply a legacy combined theme choice."""
-        from fleasion.appearance import color_mode
-
         ThemeManager.apply_appearance(
             'Glass' if theme == 'Glass' else 'Fusion',
             'Dark' if theme == 'Glass' else color_mode(theme),
@@ -180,13 +191,12 @@ class ThemeManager:
         if ThemeManager._system_palette is None:
             ThemeManager._system_palette = QPalette(app.palette())
         events = ThemeManager.events()
+        style_changed = glass.theme.active != (style == 'Glass')
         ThemeManager._style = style
         ThemeManager._color_mode = color_mode
         ThemeManager._accent = accent_name(accent)
         ThemeManager._current_theme = 'Glass' if style == 'Glass' else color_mode
         ThemeManager._effective_theme = color_mode
-        from . import glass
-        from .glass.state import state
 
         native_accent = ThemeManager.system_accent_color()
         state.system_accent = QColor(native_accent)
@@ -213,7 +223,9 @@ class ThemeManager:
                         theme_accent=ThemeManager._theme_accent,
                     )
                 )
-            ThemeManager._refresh_widgets(app)
+            # Cached control pixmaps belong to the previous look
+            QPixmapCache.clear()
+            ThemeManager._refresh_widgets(app, style_changed=style_changed)
         finally:
             ThemeManager._applying = False
         events.changed.emit()
@@ -226,17 +238,12 @@ class ThemeManager:
         if color_mode != 'System':
             colors = resolve_theme_colors(color_mode)
             ThemeManager._set_color_scheme(app, 'Dark' if colors.dark else 'Light')
-            return ThemeManager._theme_palette(color_mode), 'Fusion'
+            return ThemeManager.theme_palette(color_mode), 'Fusion'
         ThemeManager._set_color_scheme(app, 'Unknown')
         if sys.platform == 'win32':
             effective = ThemeManager._windows_system_theme(app)
             ThemeManager._effective_theme = effective
-            return (
-                ThemeManager._dark_palette()
-                if effective == 'Dark'
-                else ThemeManager._light_palette(),
-                'Fusion',
-            )
+            return ThemeManager.theme_palette('Dark' if effective == 'Dark' else 'Light'), 'Fusion'
         widget_style = (
             ThemeManager._system_style_name or 'Fusion'
             if style == 'Fusion' and sys.platform.startswith('linux')
@@ -305,47 +312,6 @@ class ThemeManager:
         ThemeManager._system_style_name = ThemeManager._widget_style_name(app) or None
 
     @staticmethod
-    def _apply_system_theme(app: QApplication) -> None:
-        ThemeManager._set_color_scheme(app, 'Unknown')
-
-        if sys.platform.startswith('linux'):
-            # Linux deliberately keeps the desktop's real Qt style/palette.
-            # Users commonly choose a global Qt theme (Breeze, Kvantum, etc.)
-            # and System should continue to mean exactly that.
-            ThemeManager._effective_theme = 'System'
-            current_style = app.style()
-            current_style_name = current_style.objectName() if current_style else None
-            if (
-                ThemeManager._system_style_name
-                and current_style_name != ThemeManager._system_style_name
-            ):
-                app.setStyle(ThemeManager._system_style_name)
-            app.setPalette(ThemeManager._system_palette or QPalette())
-            return
-
-        if sys.platform == 'win32':
-            # Qt's Windows system dark palette is not the palette Fleasion uses
-            # for its Dark option (and can be noticeably darker).  Keep the
-            # saved/selected option as System, but resolve Windows' actual app
-            # appearance and use the exact same Fleasion palette as Light/Dark.
-            effective = ThemeManager._windows_system_theme(app)
-            ThemeManager._effective_theme = effective
-            app.setStyle('Fusion')
-            app.setPalette(
-                ThemeManager._dark_palette()
-                if effective == 'Dark'
-                else ThemeManager._light_palette()
-            )
-            return
-
-        # macOS already reports its current appearance through Qt's platform
-        # theme.  Unlike Windows, keep System dynamic/native instead of mapping
-        # it to Fleasion's forced palettes.
-        ThemeManager._effective_theme = 'System'
-        app.setStyle('Fusion')
-        app.setPalette(app.style().standardPalette())
-
-    @staticmethod
     def _windows_system_theme(app: QApplication) -> str:
         """Return the Windows app appearance as ``Light`` or ``Dark``.
 
@@ -370,120 +336,9 @@ class ThemeManager:
         return 'Dark' if app.palette().window().color().lightness() < 128 else 'Light'
 
     @staticmethod
-    def _apply_forced_theme(app: QApplication, theme: str) -> None:
-        app.setStyle('Fusion')
-        if theme == 'Dark':
-            ThemeManager._set_color_scheme(app, 'Dark')
-            app.setPalette(ThemeManager._dark_palette())
-        elif theme == 'Light':
-            ThemeManager._set_color_scheme(app, 'Light')
-            app.setPalette(ThemeManager._light_palette())
-        else:
-            app.setPalette(app.style().standardPalette())
-
-    @staticmethod
-    def _theme_palette(mode: ColorMode) -> QPalette:
-        if mode == 'Dark':
-            return ThemeManager._dark_palette()
-        if mode == 'Light':
-            return ThemeManager._light_palette()
+    def theme_palette(mode: ColorMode) -> QPalette:
+        """Qt palette of a theme from the catalog, before the accent is applied."""
         return to_qpalette(resolve_theme_colors(mode))
-
-    @staticmethod
-    def _dark_palette() -> QPalette:
-        palette = QPalette()
-        text = QColor('#f0f0f0')
-        palette.setColor(QPalette.ColorRole.Window, QColor('#323232'))
-        palette.setColor(QPalette.ColorRole.WindowText, text)
-        palette.setColor(QPalette.ColorRole.Base, QColor('#242424'))
-        palette.setColor(QPalette.ColorRole.AlternateBase, QColor('#2b2b2b'))
-        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor('#ffffdc'))
-        palette.setColor(QPalette.ColorRole.ToolTipText, QColor('#000000'))
-        palette.setColor(QPalette.ColorRole.Text, text)
-        palette.setColor(QPalette.ColorRole.Button, QColor('#323232'))
-        palette.setColor(QPalette.ColorRole.ButtonText, text)
-        palette.setColor(QPalette.ColorRole.BrightText, QColor('#4b4b4b'))
-        palette.setColor(QPalette.ColorRole.Link, QColor('#308cc6'))
-        palette.setColor(QPalette.ColorRole.Highlight, QColor('#308cc6'))
-        palette.setColor(QPalette.ColorRole.HighlightedText, text)
-        palette.setColor(QPalette.ColorRole.PlaceholderText, ThemeManager._placeholder_color(text))
-        palette.setColor(QPalette.ColorRole.Light, QColor('#4b4b4b'))
-        palette.setColor(QPalette.ColorRole.Midlight, QColor('#2a2a2a'))
-        palette.setColor(QPalette.ColorRole.Dark, QColor('#212121'))
-        palette.setColor(QPalette.ColorRole.Mid, QColor('#262626'))
-        palette.setColor(QPalette.ColorRole.Shadow, QColor('#191919'))
-        palette.setColor(
-            QPalette.ColorGroup.Disabled,
-            QPalette.ColorRole.Text,
-            QColor('#828282'),
-        )
-        palette.setColor(
-            QPalette.ColorGroup.Disabled,
-            QPalette.ColorRole.ButtonText,
-            QColor('#828282'),
-        )
-        palette.setColor(
-            QPalette.ColorGroup.Disabled,
-            QPalette.ColorRole.WindowText,
-            QColor('#828282'),
-        )
-        palette.setColor(
-            QPalette.ColorGroup.Disabled,
-            QPalette.ColorRole.HighlightedText,
-            QColor('#f0f0f0'),
-        )
-        return palette
-
-    @staticmethod
-    def _light_palette() -> QPalette:
-        palette = QPalette()
-        text = QColor('#000000')
-        palette.setColor(QPalette.ColorRole.Window, QColor('#efefef'))
-        palette.setColor(QPalette.ColorRole.WindowText, text)
-        palette.setColor(QPalette.ColorRole.Base, QColor('#ffffff'))
-        palette.setColor(QPalette.ColorRole.AlternateBase, QColor('#f7f7f7'))
-        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor('#ffffdc'))
-        palette.setColor(QPalette.ColorRole.ToolTipText, QColor('#000000'))
-        palette.setColor(QPalette.ColorRole.Text, text)
-        palette.setColor(QPalette.ColorRole.Button, QColor('#efefef'))
-        palette.setColor(QPalette.ColorRole.ButtonText, text)
-        palette.setColor(QPalette.ColorRole.BrightText, QColor('#ffffff'))
-        palette.setColor(QPalette.ColorRole.Link, QColor('#0000ff'))
-        palette.setColor(QPalette.ColorRole.Highlight, QColor('#308cc6'))
-        palette.setColor(QPalette.ColorRole.HighlightedText, QColor('#ffffff'))
-        palette.setColor(QPalette.ColorRole.PlaceholderText, ThemeManager._placeholder_color(text))
-        palette.setColor(QPalette.ColorRole.Light, QColor('#ffffff'))
-        palette.setColor(QPalette.ColorRole.Midlight, QColor('#cacaca'))
-        palette.setColor(QPalette.ColorRole.Dark, QColor('#9f9f9f'))
-        palette.setColor(QPalette.ColorRole.Mid, QColor('#b8b8b8'))
-        palette.setColor(QPalette.ColorRole.Shadow, QColor('#767676'))
-        palette.setColor(
-            QPalette.ColorGroup.Disabled,
-            QPalette.ColorRole.Text,
-            QColor('#bebebe'),
-        )
-        palette.setColor(
-            QPalette.ColorGroup.Disabled,
-            QPalette.ColorRole.ButtonText,
-            QColor('#bebebe'),
-        )
-        palette.setColor(
-            QPalette.ColorGroup.Disabled,
-            QPalette.ColorRole.WindowText,
-            QColor('#bebebe'),
-        )
-        palette.setColor(
-            QPalette.ColorGroup.Disabled,
-            QPalette.ColorRole.HighlightedText,
-            QColor('#ffffff'),
-        )
-        return palette
-
-    @staticmethod
-    def _placeholder_color(text_color: QColor) -> QColor:
-        color = QColor(text_color)
-        color.setAlpha(128)
-        return color
 
     @staticmethod
     def _set_color_scheme(app: QApplication, color_scheme_name: str) -> None:
@@ -502,16 +357,17 @@ class ThemeManager:
         return getattr(color_scheme_type, color_scheme_name, None)
 
     @staticmethod
-    def _refresh_widgets(app: QApplication) -> None:
+    def _refresh_widgets(app: QApplication, *, style_changed: bool) -> None:
         for window in app.topLevelWidgets():
             if window.parentWidget() is not None:
                 continue
-            if ThemeManager._style == 'Fusion':
-                # QSS caches inherited palettes even for rules that only set
-                # padding. Refresh those caches once, from parent to child
-                for widget in (window, *window.findChildren(QWidget)):
-                    if widget.testAttribute(Qt.WidgetAttribute.WA_StyleSheet):
-                        widget.style().polish(widget)
+            for widget in (window, *window.findChildren(QWidget)):
+                # Local style sheets cache inherited palettes even for padding-only rules
+                if widget.testAttribute(Qt.WidgetAttribute.WA_StyleSheet):
+                    widget.style().polish(widget)
+                # Fusion and Glass share a proxy, so Qt cannot see the metrics change
+                if style_changed:
+                    app.sendEvent(widget, QEvent(QEvent.Type.StyleChange))
             window.update()
 
     @staticmethod
@@ -537,17 +393,14 @@ class ThemeManager:
             )
 
         if panel_theme == 'Glass':
-            from .glass.style import glass_colors
-
             colors = glass_colors()
-            # Match the QAbstractItemView / Scraper Glass surface rather than
-            # adding an unrelated opaque navy panel above the backdrop
+            # Opaque scrolling content lets Qt reuse pixels when the page moves
             return PanelThemeColors(
                 section_background=QColor(
                     colors.well.red(), colors.well.green(), colors.well.blue(), 77
                 ),
                 section_border=QColor(colors.ink.red(), colors.ink.green(), colors.ink.blue(), 20),
-                container_background=QColor(0, 0, 0, 0),
+                container_background=colors.surface,
             )
 
         colors = resolve_theme_colors(color_mode(panel_theme))

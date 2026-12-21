@@ -41,7 +41,7 @@ jobs:
           ref: ${{ github.sha }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Resolve build versions
         id: version
@@ -83,15 +83,55 @@ jobs:
           ref: ${{ github.sha }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
       - name: Set up Python
         run: uv python install
 
+      # uv sync builds libfleasion with Cargo; reuse its compiled dependencies
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: libfleasion
+
       - name: Sync dependencies
         run: uv sync --locked --group dev
+
+      # NumPy 2.4+ wheels require x86-64-v2, which drops CPUs that the old
+      # NumPy 2.3 Windows pin still supported. Rebuild the locked version with
+      # no compiled baseline; runtime dispatch keeps SIMD kernels on newer CPUs
+      - name: Restore NumPy wheel
+        id: numpy-cache
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/numpy-wheel
+          # Old wheels restored by prefix are rebuilt when the locked NumPy changes
+          key: >-
+            ${{ format('numpy-no-baseline-v3-{0}-{1}-{2}-{3}',
+              runner.os,
+              runner.arch,
+              hashFiles('.python-version', 'src/fleasion/scripts/ci/numpy_wheel.py'),
+              hashFiles('uv.lock')) }}
+          restore-keys: >-
+            ${{ format('numpy-no-baseline-v3-{0}-{1}-{2}-',
+              runner.os,
+              runner.arch,
+              hashFiles('.python-version', 'src/fleasion/scripts/ci/numpy_wheel.py')) }}
+
+      - name: Install NumPy without a CPU baseline
+        if: runner.os == 'Windows'
+        run: uv run --no-sync python -m fleasion.scripts.ci.numpy_wheel --wheel-dir '${{ runner.temp }}/numpy-wheel'
+
+      # Save right away so a later failure doesn't throw away the compiled wheel
+      - name: Save NumPy wheel
+        if: runner.os == 'Windows' && steps.numpy-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/numpy-wheel
+          key: ${{ steps.numpy-cache.outputs.cache-primary-key }}
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -99,142 +139,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libportaudio2 libpipewire-0.3-0 libspa-0.2-modules libpulse0
 
-      - name: Install UPX
-        if: runner.os == 'Windows'
-        uses: crazy-max/ghaction-upx@c83f378efc804f828e988debb88ed6116feb2368 # v4.0.0
-        with:
-          install-only: true
 
       - name: Install Rosetta
         if: runner.os == 'macOS'
         run: sudo softwareupdate --install-rosetta --agree-to-license
+
+      # The Intel slice's uv runs under Rosetta but calls the arm64 Cargo, which
+      # cross-compiles libfleasion for this target
+      - name: Install Rust's Intel target
+        if: runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin
 
       - name: Build package
         run: uv run build
 
       - name: Verify Windows runtime payload
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $exe = Get-ChildItem dist/MVSDsion-v*-Windows.exe | Select-Object -First 1
-          if (-not $exe) {
-            throw 'Could not find the Windows executable in dist/.'
-          }
-          $listing = uv run pyi-archive_viewer -r -b -l $exe.FullName | Out-String
-          foreach ($requiredModule in @(
-            'fleasion.utils.qt_diagnostics',
-            'fleasion.cache.obj_viewer',
-            'fleasion.cache.animation_viewer',
-            'soundfile',
-            'sounddevice',
-            'cryptography.fernet',
-            'h2',
-            'h2.connection',
-            'h2.config',
-            'h2.events',
-            'h2.settings',
-            'h2.exceptions',
-            'hpack',
-            'hyperframe',
-            'win11toast',
-            'win32com.client',
-            'win32con'
-          )) {
-            $modulePattern = "(?m)(^|[\s'])$([regex]::Escape($requiredModule))([\s']|$)"
-            if ($listing -notmatch $modulePattern) {
-              throw "Windows package is missing required runtime module: $requiredModule"
-            }
-          }
-          foreach ($requiredExtension in @(
-            'win32api',
-            'win32clipboard',
-            'win32crypt',
-            'win32file',
-            'win32security'
-          )) {
-            $extensionPattern = "(?im)(^|[\\/\s'])$([regex]::Escape($requiredExtension))(?:\.[^\\/\s']+)?\.pyd([\s']|$)"
-            if ($listing -notmatch $extensionPattern) {
-              throw "Windows package is missing required PyWin32 extension: $requiredExtension"
-            }
-          }
-          foreach ($requiredDllPrefix in @('pythoncom', 'pywintypes')) {
-            $dllPattern = "(?im)(^|[\\/\s'])$([regex]::Escape($requiredDllPrefix))\d+\.dll([\s']|$)"
-            if ($listing -notmatch $dllPattern) {
-              throw "Windows package is missing required PyWin32 runtime DLL: $requiredDllPrefix"
-            }
-          }
-          foreach ($requiredPayload in @('QtOpenGL', 'opengl32sw.dll')) {
-            if ($listing -notmatch [regex]::Escape($requiredPayload)) {
-              throw "Windows package is missing required graphics payload: $requiredPayload"
-            }
-          }
+        run: uv run python -m fleasion.scripts.ci.payload.windows
 
-      - name: Prepare Linux executable
+      - name: Verify Linux runtime payload
         if: runner.os == 'Linux'
-        run: |
-          linux_binary="$(find dist -maxdepth 1 -type f -name 'MVSDsion-v*-Linux' -print -quit)"
-          if [ -z "$linux_binary" ]; then
-            echo "Could not find Linux executable in dist/." >&2
-            exit 1
-          fi
-          file "$linux_binary" | grep -q 'ELF'
-          chmod 755 "$linux_binary"
-          test -x "$linux_binary"
-
-      - name: Verify Linux audio runtime
-        if: runner.os == 'Linux'
-        run: |
-          archive_listing="$(uv run pyi-archive_viewer -b -l dist/MVSDsion-v*-Linux)"
-          printf '%s\n' "$archive_listing" | grep -Ei 'portaudio|pulse|pipewire|jack|alsa|sound' || true
-          if [[ "$archive_listing" =~ lib(portaudio|asound|jack|pulse|pulsecommon-|pipewire-) ]]; then
-            echo "Linux package must use host audio backend libraries, not the GitHub runner copies." >&2
-            exit 1
-          fi
-
-      - name: Verify Linux runtime Python dependencies
-        if: runner.os == 'Linux'
-        run: |
-          archive_listing="$(uv run pyi-archive_viewer -r -b -l dist/MVSDsion-v*-Linux)"
-          for required_module in \
-            fleasion.utils.qt_diagnostics \
-            soundfile \
-            sounddevice \
-            cryptography.fernet \
-            h2 \
-            h2.connection \
-            h2.config \
-            h2.events \
-            h2.settings \
-            h2.exceptions \
-            hpack \
-            hyperframe \
-            browser_cookie3; do
-            if ! grep -Eq "(^|[[:space:]'])${required_module}([[:space:]']|$)" <<< "$archive_listing"; then
-              echo "Linux package is missing required runtime module: $required_module" >&2
-              exit 1
-            fi
-          done
-          if ! grep -q 'DracoPy' <<< "$archive_listing"; then
-            echo "Linux package is missing the bundled DracoPy extension." >&2
-            exit 1
-          fi
-          if grep -Eq "(^|[[:space:]'])libfontconfig\.so" <<< "$archive_listing"; then
-            echo "Linux package must use the target system's Fontconfig library." >&2
-            exit 1
-          fi
-
-          if grep -Eq 'libQt6(Qml|Quick|VirtualKeyboard)|libqtvirtualkeyboardplugin' <<< "$archive_listing"; then
-            echo "Linux package must not bundle unused Qt virtual-keyboard/QML libraries." >&2
-            exit 1
-          fi
-
-          helper_listing="$(uv run pyi-archive_viewer -r -b -l dist/fleasion-linux-proxy-helper)"
-          for required_module in cryptography.x509 cryptography.x509.oid; do
-            if ! grep -Eq "(^|[[:space:]'])${required_module}([[:space:]']|$)" <<< "$helper_listing"; then
-              echo "Linux proxy helper is missing required runtime module: $required_module" >&2
-              exit 1
-            fi
-          done
+        run: uv run python -m fleasion.scripts.ci.payload.linux
 
       - name: Upload package
         uses: actions/upload-artifact@v7

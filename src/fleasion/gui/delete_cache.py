@@ -7,11 +7,12 @@ import time
 from typing import ClassVar
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QFontDatabase, QIcon
-from PySide6.QtWidgets import QDialog, QLabel, QTextEdit, QVBoxLayout
+from PySide6.QtGui import QFontDatabase
+from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QTextEdit, QVBoxLayout, QWidget
 
 from fleasion.localization import tr
-from fleasion.utils import delete_cache, get_icon_path, log_buffer
+from fleasion.utils import delete_cache, log_buffer
+from fleasion.widgets.text import style_text
 
 
 class DeleteCacheWindow(QDialog):
@@ -40,13 +41,7 @@ class DeleteCacheWindow(QDialog):
         )
 
         self._setup_ui()
-        self._set_icon()
         self._start_deletion()
-
-    def _set_icon(self) -> None:
-        """Set window icon."""
-        if icon_path := get_icon_path():
-            self.setWindowIcon(QIcon(str(icon_path)))
 
     def _setup_ui(self) -> None:
         """Setup the UI."""
@@ -55,7 +50,7 @@ class DeleteCacheWindow(QDialog):
 
         # Title
         title_label = QLabel(tr('ui.gui.delete_cache.deleting_cache'))
-        title_label.setStyleSheet('font-size: 11pt; font-weight: bold;')
+        style_text(title_label, point_size=11, bold=True)
         layout.addWidget(title_label)
 
         # Status text area
@@ -117,3 +112,16 @@ class DeleteCacheWindow(QDialog):
 
         thread = threading.Thread(target=perform, daemon=True)
         thread.start()
+
+
+def show_delete_cache_window() -> None:
+    """Clear the Roblox cache, reporting progress in its own window."""
+    DeleteCacheWindow().show()
+
+
+class ClearCacheButton(QPushButton):
+    """The Clear Cache button shown in the footer of every tab."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(tr('ui.gui.delete_cache.clear_cache'), parent)
+        self.clicked.connect(show_delete_cache_window)

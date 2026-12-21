@@ -33,9 +33,10 @@ if TYPE_CHECKING:
 
     from PySide6.QtCore import SignalInstance
 
+    from fleasion.config.settings import Settings
     from fleasion.config.types import HotkeyBinding
 
-    from .hotkey_config import HotkeyConfig, HotkeyProxy
+    from .hotkey_config import HotkeyProxy
 
 
 # ``struct input_event`` on Linux.  Native alignment keeps this correct for
@@ -575,12 +576,12 @@ class LinuxCustomFFlagHotkeyController(QObject):
 
     def __init__(
         self,
-        config_manager: HotkeyConfig | None = None,
+        settings: Settings | None = None,
         proxy_master: HotkeyProxy | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
-        self._config = config_manager
+        self._config = settings
         self._proxy_master = proxy_master
         self._service = LinuxHotkeyService(self)
         self._service.activated.connect(self.toggle_target)
@@ -593,7 +594,7 @@ class LinuxCustomFFlagHotkeyController(QObject):
         if self._config is None or not self._config.custom_fflags_enabled:
             self._service.set_bindings({})
             return
-        bindings = dict(self._config.custom_fflag_keybinds)
+        bindings: dict[str, Mapping[str, object]] = dict(self._config.custom_fflag_keybinds)
         bindings.update(
             {
                 f'folder:{name}': binding
@@ -647,11 +648,6 @@ class LinuxCustomFFlagHotkeyController(QObject):
         else:
             disabled.add(name)
         self._config.custom_fflag_disabled = sorted(disabled)
-        if self._proxy_master is not None:
-            try:
-                self._proxy_master.refresh_custom_fflag_interception()
-            except Exception as exc:  # ruff: ignore[blind-except]
-                log_buffer.log('CustomFFlags', f'Could not refresh proxy interception: {exc}')
         log_buffer.log(
             'CustomFFlags',
             f'Linux keybind turned {name} {"on" if is_enabled else "off"}',
@@ -672,11 +668,6 @@ class LinuxCustomFFlagHotkeyController(QObject):
         else:
             disabled.add(name)
         self._config.custom_fflag_disabled_folders = sorted(disabled)
-        if self._proxy_master is not None:
-            try:
-                self._proxy_master.refresh_custom_fflag_interception()
-            except Exception as exc:  # ruff: ignore[blind-except]
-                log_buffer.log('CustomFFlags', f'Could not refresh proxy interception: {exc}')
         log_buffer.log(
             'CustomFFlags',
             f'Linux keybind turned folder {name} {"on" if is_enabled else "off"}',

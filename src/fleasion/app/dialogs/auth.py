@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import html
-import importlib
 import sys
 import webbrowser
 from pathlib import PureWindowsPath
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -32,41 +30,53 @@ from fleasion.app.error_details import (
     ErrorDetails,
     is_object_list as _is_object_list,
 )
+from fleasion.config.settings import MACOS_AUTH_SOURCES, one_of
 from fleasion.localization import tr
 from fleasion.utils import (
     app_discord,
-    get_icon_path,
     launch_as_standard_user,
     log_buffer,
     run_in_thread,
 )
+from fleasion.widgets.text import style_text
+lazy from fleasion.gui.rando_stuff_tab import AddAccountDialog
+lazy from fleasion.utils.roblox import auth as roblox_auth
 
 if TYPE_CHECKING:
     from fleasion.app.tray import SystemTray
-    from fleasion.config import ConfigManager
+    from fleasion.config.app_config import AppConfig
 
 
 AUTH_SKIP_SELECTION_KEY = 'continue_without_token'
 
 
+def set_macos_auth_source(app_config: AppConfig, source: str) -> None:
+    """Record where macOS sign-in comes from, and wake anything waiting to sign in.
+
+    The auth module reads the choice from the settings file, so it's written
+    before the waiters are woken.
+    """
+    app_config.settings.macos_auth_source = one_of(source, MACOS_AUTH_SOURCES)
+    app_config.file.flush()
+    roblox_auth.notify_auth_source_changed()
+
+
 def choose_macos_auth_source_on_launch(
-    config_manager: ConfigManager, tray: SystemTray | None = None, *, force: bool = False
+    app_config: AppConfig, tray: SystemTray | None = None, *, force: bool = False
 ) -> str:
     """Ask macOS users which browser should be queried for Roblox auth."""
     if sys.platform != 'darwin':
         return 'unavailable'
-    if config_manager.macos_auth_source and not force:
+    if app_config.settings.macos_auth_source and not force:
 
         def _configured_auth_source_is_valid() -> bool:
-            roblox_auth = importlib.import_module('fleasion.utils.roblox_auth')
             if roblox_auth.get_roblosecurity(include_keychain_browsers=True):
                 return True
             log_buffer.log(
                 'Auth',
-                f'Configured Roblox login source {config_manager.macos_auth_source} did not produce a valid token; reopening browser picker',
+                f'Configured Roblox login source {app_config.settings.macos_auth_source} did not produce a valid token; reopening browser picker',
             )
-            config_manager.macos_auth_source = ''
-            roblox_auth.notify_auth_source_changed()
+            set_macos_auth_source(app_config, '')
             return False
 
         try:
@@ -78,7 +88,7 @@ def choose_macos_auth_source_on_launch(
                 'Auth',
                 f'Unexpected error while validating configured macOS auth source: {type(exc).__name__}: {exc}',
             )
-            config_manager.macos_auth_source = ''
+            set_macos_auth_source(app_config, '')
 
     top = QApplication.topLevelWidgets()
     parent = next((w for w in top if w.isVisible()), None)
@@ -99,12 +109,12 @@ def choose_macos_auth_source_on_launch(
     layout.setSpacing(14)
 
     title = QLabel(tr('app.which_browser_is_signed_in_to_roblox'))
-    title.setStyleSheet('font-size: 18px; font-weight: 700;')
+    style_text(title, pixel_size=18, bold=True)
     layout.addWidget(title)
 
     warning = QLabel(tr('app.most_fleasion_account_aware_features_will_not'))
     warning.setWordWrap(True)
-    warning.setStyleSheet('font-weight: 600; color: #e0a53a;')
+    style_text(warning, tone='warning', bold=True)
     layout.addWidget(warning)
 
     body = QLabel(tr('app.choose_the_browser_where_roblox_com_is'))
@@ -147,8 +157,6 @@ def choose_macos_auth_source_on_launch(
         msg.setInformativeText(message)
         exit_button = msg.addButton(tr('app.exit_fleasion'), QMessageBox.ButtonRole.DestructiveRole)
         msg.addButton(QMessageBox.StandardButton.Ok)
-        if icon_path := get_icon_path():
-            msg.setWindowIcon(QIcon(str(icon_path)))
         msg.exec()
         if msg.clickedButton() == exit_button:
             quit_after_modal_closes(dialog, tray, selected)
@@ -171,7 +179,6 @@ def choose_macos_auth_source_on_launch(
         _set_busy(browser)
 
         def _discover_browser_auth() -> tuple[str | None, str | None]:
-            roblox_auth = importlib.import_module('fleasion.utils.roblox_auth')
             cookie, source = roblox_auth.discover_browser_roblosecurity(
                 include_keychain=True,
                 explicit_import=True,
@@ -225,14 +232,8 @@ def choose_macos_auth_source_on_launch(
     buttons.extend((manual_btn, skip_btn))
 
     def _manual_import() -> None:
-        lazy_module = importlib.import_module('fleasion.gui.rando_stuff_tab')
-        add_account_dialog_cls = lazy_module.AddAccountDialog
-        roblox_auth = importlib.import_module('fleasion.utils.roblox_auth')
-
-        dlg = add_account_dialog_cls(dialog, title=tr('app.auth_source.import_title'))
+        dlg = AddAccountDialog(dialog, title=tr('app.auth_source.import_title'))
         dlg.set_ok_label(tr('app.auth_source.import_button'))
-        if icon_path := get_icon_path():
-            dlg.setWindowIcon(QIcon(str(icon_path)))
         if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.result_cookie:
             return
         valid, detail = roblox_auth.validate_roblosecurity_for_import(dlg.result_cookie)
@@ -261,16 +262,9 @@ def choose_macos_auth_source_on_launch(
     skip_btn.clicked.connect(_continue_without_token)
     exit_btn.clicked.connect(_exit_from_auth_prompt)
 
-    if icon_path := get_icon_path():
-        dialog.setWindowIcon(QIcon(str(icon_path)))
-
     dialog.exec()
     if selected_browser := selected.get('browser'):
-        config_manager.macos_auth_source = selected_browser
-        roblox_auth = importlib.import_module('fleasion.utils.roblox_auth')
-        roblox_auth.notify_auth_source_changed()
-        if tray is not None:
-            tray.refresh_settings_tab()
+        set_macos_auth_source(app_config, selected_browser)
         return 'selected'
     if selected.get('continue_without_token'):
         return 'skipped'
@@ -422,9 +416,6 @@ def show_auth_cookie_unavailable_dialog(
         exit_button = msg.addButton(tr('app.exit_fleasion'), QMessageBox.ButtonRole.DestructiveRole)
         msg.addButton(QMessageBox.StandardButton.Ok)
 
-    if icon_path := get_icon_path():
-        msg.setWindowIcon(QIcon(str(icon_path)))
-
     for label in msg.findChildren(QLabel):
         label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextBrowserInteraction
@@ -479,25 +470,21 @@ class AuthCheckInvoker(QObject):
     completed = Signal(bool, dict)
 
 
-def schedule_startup_auth_check(
-    config_manager: ConfigManager, tray: SystemTray, parent: QObject
-) -> None:
+def schedule_startup_auth_check(app_config: AppConfig, tray: SystemTray, parent: QObject) -> None:
     """Schedule browser discovery and deliver its result on the GUI thread."""
     auth_prompt_shown = False
     auth_check_invoker = AuthCheckInvoker(parent)
 
     def _retry_macos_auth(details: dict[str, object]) -> tuple[dict[str, object], bool]:
-        roblox_auth = importlib.import_module('fleasion.utils.roblox_auth')
-        if not config_manager.macos_auth_source:
+        if not app_config.settings.macos_auth_source:
             return details, False
 
         log_buffer.log(
             'Auth',
-            f'Configured Roblox login source {config_manager.macos_auth_source} did not produce a valid token; reopening browser picker',
+            f'Configured Roblox login source {app_config.settings.macos_auth_source} did not produce a valid token; reopening browser picker',
         )
-        config_manager.macos_auth_source = ''
-        roblox_auth.notify_auth_source_changed()
-        choice_result = choose_macos_auth_source_on_launch(config_manager, tray, force=True)
+        set_macos_auth_source(app_config, '')
+        choice_result = choose_macos_auth_source_on_launch(app_config, tray, force=True)
         if choice_result in {'selected', 'already-configured'}:
             if roblox_auth.get_roblosecurity(include_keychain_browsers=True):
                 return details, True
@@ -527,12 +514,11 @@ def schedule_startup_auth_check(
         show_auth_cookie_unavailable_dialog(details, tray)
 
     auth_check_invoker.completed.connect(_handle_auth_check_complete)
-    initial_auth_choice = choose_macos_auth_source_on_launch(config_manager, tray)
+    initial_auth_choice = choose_macos_auth_source_on_launch(app_config, tray)
     if initial_auth_choice == 'skipped':
         auth_prompt_shown = True
 
         def _load_skip_details() -> ErrorDetails:
-            roblox_auth = importlib.import_module('fleasion.utils.roblox_auth')
             roblox_auth.get_roblosecurity(include_keychain_browsers=False)
             return roblox_auth.get_auth_failure_details()
 
@@ -550,7 +536,6 @@ def schedule_startup_auth_check(
 
     def _check_auth_cookie_once() -> None:
         def _load_auth_cookie() -> tuple[object, ErrorDetails]:
-            roblox_auth = importlib.import_module('fleasion.utils.roblox_auth')
             if sys.platform == 'darwin':
                 log_buffer.log('Auth', 'Running startup Roblox login discovery')
             cookie = roblox_auth.get_roblosecurity(

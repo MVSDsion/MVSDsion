@@ -8,11 +8,11 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from fleasion.utils import log_buffer, run_in_thread
-from fleasion.utils.linux_clients import LINUX_CLIENTS_BY_KEY
-from fleasion.utils.platform_linux import detect_running_linux_client_mismatch
+from fleasion.utils.linux.client_registry import LINUX_CLIENTS_BY_KEY
+from fleasion.utils.linux.desktop import detect_running_linux_client_mismatch
 
 if TYPE_CHECKING:
-    from fleasion.config.manager import ConfigManager
+    from fleasion.config.app_config import AppConfig
     from fleasion.proxy.master import ProxyMaster
 
 
@@ -22,11 +22,9 @@ class LinuxClientMismatchWatcher(QObject):
     mismatch_detected = Signal(str, str)
     _scan_complete = Signal(str, str, str)
 
-    def __init__(
-        self, config_manager: ConfigManager, proxy_master: ProxyMaster, parent: QObject
-    ) -> None:
+    def __init__(self, app_config: AppConfig, proxy_master: ProxyMaster, parent: QObject) -> None:
         super().__init__(parent)
-        self._config = config_manager
+        self._config = app_config
         self._proxy = proxy_master
         self._scanning = False
         self._stopped = False
@@ -43,12 +41,12 @@ class LinuxClientMismatchWatcher(QObject):
 
     def check(self) -> None:
         """Start at most one background process scan; never block the GUI."""
-        selected = str(getattr(self._config, 'linux_client', 'auto'))
+        selected = self._config.settings.linux_client
         if (
             self._stopped
             or self._scanning
             or not self._proxy.is_running
-            or not self._config.proxy_features_enabled
+            or not self._config.settings.proxy_features_enabled
             or selected not in LINUX_CLIENTS_BY_KEY
         ):
             return
@@ -76,9 +74,9 @@ class LinuxClientMismatchWatcher(QObject):
             return
         if (
             self._stopped
-            or str(getattr(self._config, 'linux_client', 'auto')) != selected
+            or self._config.settings.linux_client != selected
             or not self._proxy.is_running
-            or not self._config.proxy_features_enabled
+            or not self._config.settings.proxy_features_enabled
             or QApplication.activeModalWidget() is not None
         ):
             return

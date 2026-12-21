@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import html
-import importlib
 import ipaddress
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, Qt, Signal, Slot
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QLabel,
@@ -34,17 +32,20 @@ from fleasion.app.error_details import (
     is_error_details as _is_error_details,
     is_object_list as _is_object_list,
 )
+from fleasion.config.types import UpstreamMode
 from fleasion.localization import tr
+from fleasion.proxy.types import ProxyStartError
 from fleasion.utils import (
     app_discord,
-    get_icon_path,
     log_buffer,
     open_folder,
 )
+lazy from fleasion.utils.macos import proxy_helper as macos_proxy_helper
 
 if TYPE_CHECKING:
     from fleasion.app.tray import SystemTray
-    from fleasion.config import ConfigManager
+    from fleasion.config.app_config import AppConfig
+    from fleasion.config.settings import Settings
 
 
 UNSPECIFIED_LOCAL_ADDRESS = str(ipaddress.IPv4Address(0))
@@ -108,8 +109,6 @@ def show_proxy_bind_error_dialog(details: ErrorDetails) -> None:
         )
     )
     msg.setStandardButtons(QMessageBox.StandardButton.Ok)
-    if icon_path := get_icon_path():
-        msg.setWindowIcon(QIcon(str(icon_path)))
 
     for label in msg.findChildren(QLabel):
         label.setTextInteractionFlags(
@@ -186,8 +185,6 @@ def show_macos_ca_patch_failed_dialog(details: ErrorDetails) -> str | None:
         msg.setDefaultButton(install_button)
     else:
         msg.setStandardButtons(QMessageBox.StandardButton.Ok)
-    if icon_path := get_icon_path():
-        msg.setWindowIcon(QIcon(str(icon_path)))
 
     for label in msg.findChildren(QLabel):
         label.setTextInteractionFlags(
@@ -220,8 +217,6 @@ def show_macos_ca_trust_failed_dialog(details: ErrorDetails) -> None:
         tr('app.froststrap_and_appleblox_can_contact_intercepted_roblox', value0=raw_error)
     )
     msg.setStandardButtons(QMessageBox.StandardButton.Ok)
-    if icon_path := get_icon_path():
-        msg.setWindowIcon(QIcon(str(icon_path)))
     msg.exec()
 
 
@@ -285,9 +280,6 @@ def windows_ca_permission_denied_dirs(details: ErrorDetails) -> list[Path]:
 
 def show_macos_relay_failed_dialog(details: ErrorDetails) -> str:
     """Explain a failed privileged relay and return the requested recovery action."""
-    lazy_module = importlib.import_module('fleasion.utils.macos_proxy_helper')
-    helper_log_dir = lazy_module.HELPER_LOG_DIR
-
     top = QApplication.topLevelWidgets()
     parent = next((w for w in top if w.isVisible()), None)
     on_top = any(
@@ -332,8 +324,6 @@ def show_macos_relay_failed_dialog(details: ErrorDetails) -> str:
         logs_button = msg.addButton(tr('app.open_helper_logs'), QMessageBox.ButtonRole.ActionRole)
         close_button = msg.addButton(QMessageBox.StandardButton.Close)
         msg.setDefaultButton(reinstall_button)
-        if icon_path := get_icon_path():
-            msg.setWindowIcon(QIcon(str(icon_path)))
 
         for label in msg.findChildren(QLabel):
             label.setTextInteractionFlags(
@@ -348,7 +338,7 @@ def show_macos_relay_failed_dialog(details: ErrorDetails) -> str:
         if clicked == reinstall_button:
             return 'reinstall'
         if clicked == logs_button:
-            open_folder(helper_log_dir)
+            open_folder(macos_proxy_helper.HELPER_LOG_DIR)
             continue
         if clicked == close_button:
             return 'close'
@@ -376,20 +366,21 @@ class ProxyErrorInvoker(QObject):
 
     @Slot(str, dict)
     def handle_proxy_error(self, code: str, details: dict[str, object]) -> None:
-        if code == 'port_bind_failed':
+        if code == ProxyStartError.PORT_BIND_FAILED:
             show_proxy_bind_error_dialog(details)
-        elif code == 'hosts_write_exhausted':
+        elif code == ProxyStartError.HOSTS_WRITE_EXHAUSTED:
             show_hosts_write_exhausted_dialog(details)
-        elif code == 'hosts_entries_would_exceed_limit':
+        elif code == ProxyStartError.HOSTS_ENTRIES_WOULD_EXCEED_LIMIT:
             show_hosts_capacity_dialog(details)
-        elif code in {'hosts_file_too_large', 'hosts_file_repair_failed'}:
+        elif code in {
+            ProxyStartError.HOSTS_FILE_TOO_LARGE,
+            ProxyStartError.HOSTS_FILE_REPAIR_FAILED,
+        }:
             show_oversized_hosts_file_dialog(details, on_repaired=self.retry_proxy.emit)
-        elif code == 'linux_hosts_read_only':
+        elif code == ProxyStartError.LINUX_HOSTS_READ_ONLY:
             show_linux_hosts_read_only_dialog(details)
-        elif code == 'macos_ca_patch_failed':
+        elif code == ProxyStartError.MACOS_CA_PATCH_FAILED:
             if show_macos_ca_patch_failed_dialog(details) == 'install_helper':
-                macos_proxy_helper = importlib.import_module('fleasion.utils.macos_proxy_helper')
-
                 ok, detail = macos_proxy_helper.install_helper()
                 if ok:
                     log_buffer.log(
@@ -404,9 +395,9 @@ class ProxyErrorInvoker(QObject):
                         tr('app.fleasion_proxy_helper_installation_failed'),
                         tr('app.fleasion_could_not_install_or_start_the', value0=detail),
                     )
-        elif code == 'macos_ca_trust_failed':
+        elif code == ProxyStartError.MACOS_CA_TRUST_FAILED:
             show_macos_ca_trust_failed_dialog(details)
-        elif code == 'roblox_ca_patch_failed':
+        elif code == ProxyStartError.ROBLOX_CA_PATCH_FAILED:
             denied_dirs = windows_ca_permission_denied_dirs(details)
             if denied_dirs:
                 show_roblox_permission_failure(
@@ -417,13 +408,11 @@ class ProxyErrorInvoker(QObject):
                 )
             else:
                 show_roblox_ca_patch_failed_dialog(details)
-        elif code == 'macos_relay_failed':
+        elif code == ProxyStartError.MACOS_RELAY_FAILED:
             action = show_macos_relay_failed_dialog(details)
             if action == 'retry':
                 self.retry_proxy.emit()
             elif action == 'reinstall':
-                macos_proxy_helper = importlib.import_module('fleasion.utils.macos_proxy_helper')
-
                 ok, detail = macos_proxy_helper.install_helper()
                 if ok:
                     log_buffer.log(
@@ -441,32 +430,31 @@ class ProxyErrorInvoker(QObject):
                         tr('app.fleasion_proxy_helper_reinstall_failed'),
                         tr('app.fleasion_could_not_reinstall_or_restart_the', value0=detail),
                     )
-        elif code == 'upstream_connect_failed':
+        elif code == ProxyStartError.UPSTREAM_CONNECT_FAILED:
             show_windows_upstream_firewall_dialog(details)
-        elif code == 'tls_self_test_failed':
+        elif code == ProxyStartError.TLS_SELF_TEST_FAILED:
             show_tls_self_test_failed_dialog(details)
 
 
-def manual_upstream_credentials_missing(config_manager: ConfigManager) -> bool:
-    mode = config_manager.upstream_transport_mode
-    if mode == 'http_connect':
-        return not bool(
-            config_manager.upstream_http_connect_username.strip()
-            or config_manager.upstream_http_connect_password
-        )
-    if mode == 'socks5':
-        return not bool(
-            config_manager.upstream_socks5_username.strip()
-            or config_manager.upstream_socks5_password
-        )
-    return False
+def manual_upstream_credentials_missing(settings: Settings) -> bool:
+    """Whether the selected manual upstream proxy has neither a username nor a password."""
+    match settings.upstream_transport_mode:
+        case UpstreamMode.HTTP_CONNECT:
+            username = settings.upstream_http_connect_username
+            password = settings.upstream_http_connect_password
+        case UpstreamMode.SOCKS5:
+            username = settings.upstream_socks5_username
+            password = settings.upstream_socks5_password
+        case _:
+            return False
+    return not (username.strip() or password)
 
 
 def disable_proxy_features_after_start_failure(
-    config_manager: ConfigManager, tray: SystemTray | None, reason: str
+    app_config: AppConfig, tray: SystemTray | None, reason: str
 ) -> None:
     """Handle proxy startup failure without silently mutating the saved setting."""
-    if not config_manager.proxy_features_enabled:
+    if not app_config.settings.proxy_features_enabled:
         return
     if sys.platform.startswith('linux'):
         log_buffer.log(
@@ -486,4 +474,4 @@ def disable_proxy_features_after_start_failure(
     if tray is not None:
         tray.set_proxy_features_enabled(False)
     else:
-        config_manager.proxy_features_enabled = False
+        app_config.settings.proxy_features_enabled = False

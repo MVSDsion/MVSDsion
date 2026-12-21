@@ -85,7 +85,11 @@ class StudioPanel(QWidget):
         self.stage = QStackedWidget()
         self.loading = QLabel('Loading the model...')
         self.loading.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.loading.setStyleSheet('color: palette(placeholder-text); background-color: #000000;')
+        from .preview_frame import preview_tint
+
+        self.loading.setStyleSheet(
+            f'color: palette(placeholder-text); background-color: {preview_tint(self.palette()).name()};'
+        )
         self.stage.addWidget(self.loading)
         from .preview_frame import FrameOverlay
 
@@ -178,7 +182,8 @@ class StudioPanel(QWidget):
         if texture is None or model is None:
             # Still loading another default skin's texture
             return
-        from .textured_viewer import TexturedObjViewer
+        # No 3D rendering: an OpenGL context can abort the app on some drivers
+        from .flat_preview import FlatTexturePreview
 
         self._texture = downscale(texture, _PREVIEW_SIZE)
         self._source = dominant_hue(self._texture)
@@ -188,13 +193,15 @@ class StudioPanel(QWidget):
             self.picker.set_color(QColor.fromHsvF(hue % 1.0, min(1.0, sat), min(1.0, val)), emit=False)
         if self.viewer is None:
             # The angle comes from the website; it slowly turns only when the owner allows it
-            viewer = TexturedObjViewer(interactive=False)
+            viewer = FlatTexturePreview(interactive=False)
             viewer.load_obj_data(model)
             viewer.set_angle(*self._angle)
             viewer.set_auto_rotate(self._rotate)
             self.viewer = viewer
             self.stage.addWidget(viewer)
-        self.viewer.set_background(*manager.background(self.category))  # type: ignore[attr-defined]
+        from .preview_frame import studio_background
+
+        self.viewer.set_background(*studio_background(manager, self.category, self.palette()))  # type: ignore[attr-defined]
         self.stage.setCurrentWidget(self.viewer)
         self.stage_frame.raise_()  # the stack raises its current page; keep the frame above it
         self._update_preview()
@@ -325,21 +332,38 @@ class StudioPanel(QWidget):
 
     source_card: QWidget | None = None
 
-    def _show_card_picture(self) -> None:
-        """Until the 3D view is built, show the card's own (cached) 3D picture."""
-        from shiboken6 import isValid
+    def _show_backdrop(self) -> None:
+        """Until the 3D view is built, show exactly the background it will draw.
 
-        card = self.source_card
-        stage = getattr(card, 'stage', None) if card is not None and isValid(card) else None
-        if stage is None:
-            return
-        picture = stage.grab()
+        The model then appears on the same backdrop, so nothing jumps or flashes
+        (a scaled card picture showed its badge, tag and border for a moment).
+        """
+        import numpy as np
+        from PySide6.QtGui import QImage, QLinearGradient, QPixmap
+
         size = self.stage.size()
-        if picture.isNull() or size.isEmpty():
+        if size.isEmpty():
             return
-        self.loading.setPixmap(
-            picture.scaled(size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-        )
+        from .preview_frame import studio_background
+
+        top, bottom, picture = studio_background(self.service.studios, self.category, self.palette())
+        backdrop = QPixmap(size)
+        painter = QPainter(backdrop)
+        if picture is not None:
+            pixels = np.ascontiguousarray(np.clip(picture * 255.0 + 0.5, 0, 255).astype(np.uint8))
+            image = QImage(pixels.data, pixels.shape[1], pixels.shape[0], pixels.shape[1] * 4, QImage.Format.Format_RGBA8888)
+            cover = QPixmap.fromImage(image).scaled(
+                size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
+            )
+            painter.drawPixmap((size.width() - cover.width()) // 2, (size.height() - cover.height()) // 2, cover)
+        else:
+            gradient = QLinearGradient(0, 0, 0, size.height())
+            gradient.setColorAt(0.0, QColor.fromRgbF(*top))
+            gradient.setColorAt(1.0, QColor.fromRgbF(*bottom))
+            painter.fillRect(backdrop.rect(), gradient)
+        painter.end()
+        self.loading.setText('')
+        self.loading.setPixmap(backdrop)
 
     def open_panel(self) -> None:
         from .grow_pop import GrowPop, source_of
@@ -351,7 +375,7 @@ class StudioPanel(QWidget):
         layout = self.card.layout()
         if layout is not None:
             layout.activate()
-        self._show_card_picture()
+        self._show_backdrop()
         self.raise_()
         self.show()
         source, picture = source_of(self.source_card, parent)

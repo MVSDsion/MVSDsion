@@ -1,7 +1,6 @@
 """About window."""
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QDialog, QFrame, QLabel, QPushButton, QVBoxLayout
 
 from fleasion.localization import tr
@@ -11,8 +10,8 @@ from fleasion.utils import (
     APP_DISPLAY_NAME,
     APP_LOGIC,
     APP_VERSION,
-    get_icon_path,
 )
+from fleasion.widgets.text import style_text
 
 FLEASION_REPO = 'https://github.com/fleasion/Fleasion'
 
@@ -32,11 +31,6 @@ class AboutWindow(QDialog):
         # The website's credits change the height, so only the width is fixed
         self.setFixedWidth(360)
         self.setMinimumHeight(270)
-        self._set_icon()
-
-    def _set_icon(self) -> None:
-        if icon_path := get_icon_path():
-            self.setWindowIcon(QIcon(str(icon_path)))
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout()
@@ -45,13 +39,13 @@ class AboutWindow(QDialog):
 
         # App name
         name_label = QLabel(APP_DISPLAY_NAME)
-        name_label.setStyleSheet('font-size: 16pt; font-weight: bold;')
+        style_text(name_label, point_size=16, bold=True)
         name_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(name_label)
 
         # Version
         version_label = QLabel(tr('ui.gui.about.version_value', value0=APP_VERSION))
-        version_label.setStyleSheet('color: palette(placeholder-text); font-size: 9pt;')
+        style_text(version_label, tone='muted', point_size=9)
         version_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(version_label)
 
@@ -95,7 +89,7 @@ class AboutWindow(QDialog):
         layout.addWidget(concept_label)
 
         handles_label = QLabel(tr('ui.gui.about.discord_handles'))
-        handles_label.setStyleSheet('color: palette(placeholder-text); font-size: 8pt;')
+        style_text(handles_label, tone='muted', point_size=8)
         handles_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(handles_label)
 

@@ -12,7 +12,9 @@ __all__ = [
     'APP_VERSION',
     'WINDOWS_ENV_PROXY_BACKEND_PORT',
     'app_discord',
+    'app_update_repo',
     'set_app_discord',
+    'set_app_update_repo',
 ]
 
 from importlib.metadata import PackageNotFoundError, metadata as distribution_metadata
@@ -57,6 +59,23 @@ def set_app_discord(value: str) -> None:
     text = value.strip()
     prefixes = ('http://', 'https://', 'discord.gg/', 'discord.com/', 'discordapp.com/')
     _discord_override = text if text.startswith(prefixes) else ''
+
+
+# The GitHub repo the app checks for updates. The website can point it elsewhere.
+APP_UPDATE_REPO_DEFAULT = 'https://github.com/MVSDsion/MVSDsion'
+_update_repo_override = ''
+
+
+def app_update_repo() -> str:
+    """The GitHub repo URL to check for updates (website override, else the default)."""
+    return _update_repo_override or APP_UPDATE_REPO_DEFAULT
+
+
+def set_app_update_repo(value: str) -> None:
+    """Set (``''`` clears) the website's update repo; only github.com URLs stick."""
+    global _update_repo_override  # noqa: PLW0603 - a single process-wide setting
+    text = value.strip()
+    _update_repo_override = text if text.startswith('https://github.com/') else ''
 APP_REPO = _project_url('Repository')
 # MVSDsion never installs Fleasion releases, so the updater has no source
 APP_UPDATE_REPO = ''

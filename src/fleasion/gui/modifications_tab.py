@@ -20,15 +20,12 @@ from typing import TYPE_CHECKING, cast, override
 
 from PySide6.QtCore import (
     QAbstractItemModel,
-    QEasingCurve,
     QEvent,
     QModelIndex,
     QObject,
     QPersistentModelIndex,
     QPointF,
-    QPropertyAnimation,
     QRect,
-    QRectF,
     QSignalBlocker,
     QSize,
     Qt,
@@ -47,7 +44,6 @@ from PySide6.QtGui import (
     QKeySequence,
     QMouseEvent,
     QPainter,
-    QPainterPath,
     QPaintEvent,
     QPalette,
     QPen,
@@ -83,7 +79,6 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSlider,
-    QSpinBox,
     QStackedWidget,
     QStyle,
     QStyledItemDelegate,
@@ -98,8 +93,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+lazy import requests
 
-from fleasion.cache.tools.ktx_to_png import convert as ktx_to_png, strip_prefixed_ktx
+from fleasion.config import fflags
+from fleasion.config.settings import ProfilePicture
+from fleasion.gui.page_margins import PageMargins
 from fleasion.localization import tr, tr_count, translation_values
 from fleasion.modifications.fflag_profiles import FastFlagProfileManager
 from fleasion.modifications.fflag_static import (
@@ -120,14 +118,21 @@ from fleasion.modifications.fflag_windows_catalog import (
     scan_windows_player,
     selectable_qualified_name,
 )
-from fleasion.modifications.manager import normalise_target_path, target_path_for_roblox_dir
+from fleasion.modifications.manager import (
+    MOD_ORIGINALS_DIR,
+    normalise_target_path,
+    target_path_for_roblox_dir,
+)
 from fleasion.modifications.platform_targets import (
     read_current_platform_original_asset,
     target_path_for_current_platform,
 )
 from fleasion.modifications.stash_paths import resource_stash_dir
 from fleasion.utils import APP_CACHE_DIR, log_buffer, open_folder
-from fleasion.utils.fflag_resolution import (
+from fleasion.utils.formats.json_types import as_json_object
+from fleasion.utils.net.http import http_get
+from fleasion.utils.paths import FFLAG_CATALOG_CACHE_FILENAME
+from fleasion.utils.roblox.fflag_resolution import (
     FFLAG_CATALOG_CACHE_TTL_SECONDS,
     full_prefix,
     invalidate_selected_player_cache,
@@ -135,14 +140,38 @@ from fleasion.utils.fflag_resolution import (
     known_untyped_names,
     qualified_matches,
 )
-from fleasion.utils.http import http_get
-from fleasion.utils.json_types import as_json_object
-from fleasion.utils.paths import FFLAG_CATALOG_CACHE_FILENAME
 from fleasion.utils.threading import run_in_thread
-from fleasion.widgets.spacing import GAP, PANEL_MARGINS, PANEL_PADDING
+from fleasion.widgets.no_wheel import DropdownComboBox, NoWheelSlider, NoWheelSpinBox
+from fleasion.widgets.spacing import GAP, PANEL_PADDING, panel_page_margins
 from fleasion.widgets.tab_footer import TabFooter
+from fleasion.widgets.text import style_text
+lazy from fleasion.gui import linux_hotkeys, windows_hotkeys
+lazy from fleasion.gui.delete_cache import ClearCacheButton
+lazy from fleasion.gui.linux_hotkeys import (
+    LinuxCustomFFlagHotkeyController,
+    LinuxHotkeyService,
+    launch_permission_setup,
+    modifier_mask_for_evdev_code,
+)
+lazy from fleasion.gui.windows_hotkeys import (
+    MOD_ALT,
+    MOD_CTRL,
+    MOD_SHIFT,
+    MOD_WIN,
+    WindowsCustomFFlagHotkeyController,
+    modifier_mask_for_virtual_key,
+)
+lazy from fleasion.modifications.dds_to_png import tex_to_png_bytes
+lazy from fleasion.proxy.addons.custom_fflags import normalize_custom_fflags
+lazy from fleasion.proxy.addons.original_thumbnail import fetch_original_avatar_url
+lazy from fleasion.proxy.addons.profile_picture_spoofer import clean_local_path, is_remote_image_url
+lazy from fleasion.widgets.preview.audio_player import AudioPlayerWidget
+lazy from fleasion.widgets.preview.font_viewer import FontViewerWidget
+lazy from fleasion.widgets.preview.scene import ScenePreview
+lazy from libfleasion import mesh, texture
 
-from . import glass
+from .collapsible_section import CollapsibleSection
+from .compact_combo import CompactCellComboBox
 from .fflag_virtual_model import VirtualFastFlagModel
 from .file_drop import FileDropLineEdit, local_file_path_example
 from .theme import ThemeManager
@@ -152,7 +181,7 @@ if TYPE_CHECKING:
     from typing import ClassVar, TypeIs
 
     from fleasion.app.roblox_monitor import RobloxExitMonitor
-    from fleasion.config.manager import ConfigManager
+    from fleasion.config.app_config import AppConfig
     from fleasion.config.types import (
         FastFlagAction as _FastFlagAction,
         FastFlagActions as _FastFlagActions,
@@ -163,7 +192,6 @@ if TYPE_CHECKING:
         CustomFFlagHotkeyController,
         HotkeyService as _HotkeyService,
     )
-    from fleasion.gui.linux_hotkeys import LinuxHotkeyService
     from fleasion.modifications.fflag_windows_values import WindowsValueSlot
     from fleasion.modifications.manager import ModificationManager
     from fleasion.modifications.types import (
@@ -171,7 +199,7 @@ if TYPE_CHECKING:
         NewModificationEntry as _NewModificationEntry,
     )
     from fleasion.proxy.master import ProxyMaster
-    from fleasion.utils.json_types import JsonObject, JsonValue
+    from fleasion.utils.formats.json_types import JsonObject, JsonValue
 
 
 type _HotkeyCapture = Callable[[str], tuple[bool, _HotkeyBinding | None]]
@@ -201,25 +229,6 @@ def _is_object_dict(value: object) -> TypeIs[dict[object, object]]:
     return isinstance(value, dict)
 
 
-def _is_object_collection(
-    value: object,
-) -> TypeIs[list[object] | tuple[object, ...] | set[object]]:
-    return isinstance(value, list | tuple | set)
-
-
-def _is_hotkey_bindings(value: object) -> TypeIs[_HotkeyBindings]:
-    if not _is_object_dict(value):
-        return False
-    return all(
-        isinstance(name, str)
-        and _is_object_dict(binding)
-        and all(
-            isinstance(key, str) and isinstance(item, int | str) for key, item in binding.items()
-        )
-        for name, binding in value.items()
-    )
-
-
 def _fastflag_actions(value: object) -> _FastFlagActions:
     if not _is_object_dict(value):
         return {}
@@ -247,7 +256,7 @@ def _fastflag_actions(value: object) -> _FastFlagActions:
     return actions
 
 
-def _required_config(config: ConfigManager | None) -> ConfigManager:
+def _required_config(config: AppConfig | None) -> AppConfig:
     if config is None:
         msg = 'FastFlag configuration is unavailable'
         raise RuntimeError(msg)
@@ -560,12 +569,17 @@ def _ensure_placeholder_width(line_edit: QLineEdit, minimum_width: int = 0) -> N
 
 
 # Status badge styling
-_STATUS_STYLES = {
-    'not_set': 'color: #888; font-style: italic;',
-    'pending': 'color: #4a9eda;',
-    'applied': 'font-style: normal;',
-    'orphaned_stash': 'color: #c90; font-weight: bold;',
-}
+def _style_status(label: QLabel, status: str) -> None:
+    # Every branch sets tone, weight and slant, so no earlier status leaks through
+    match status:
+        case 'not_set':
+            style_text(label, tone='muted', italic=True, bold=False)
+        case 'pending':
+            style_text(label, tone='info', italic=False, bold=False)
+        case 'orphaned_stash':
+            style_text(label, tone='warning', italic=False, bold=True)
+        case _:
+            style_text(label, italic=False, bold=False)
 
 
 # _RichTextButton — QPushButton-like label that renders HTML/rich text
@@ -691,285 +705,6 @@ class _RichTextButton(QPushButton):
         painter.end()
 
 
-# CollapsibleSection
-
-
-class _SectionArrowButton(QPushButton):
-    """Draw both disclosure directions around an identical fixed center."""
-
-    def __init__(self, *, expanded: bool) -> None:
-        super().__init__()
-        self._expanded = expanded
-        self.setCheckable(True)
-        self.setChecked(expanded)
-        self.setFlat(True)
-        # A single stylesheet prevents state-dependent font metrics from
-        # changing the button width and shifting the adjacent section title
-        self.setStyleSheet(
-            'border: 0; background: transparent; padding: 0; '
-            'min-width: 14px; max-width: 14px; min-height: 18px; max-height: 18px;'
-        )
-        self.setFixedSize(14, 18)
-
-    def set_expanded(self, expanded: bool) -> None:
-        self._expanded = expanded
-        self.setChecked(expanded)
-        self.update()
-
-    @override
-    def paintEvent(self, _event: QPaintEvent) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(self.palette().buttonText())
-        # Widget dimensions are pixel counts; QRectF(self.rect()).center()
-        # would place the center half a pixel off for these even dimensions
-        x, y = self.width() / 2, self.height() / 2
-        if self._expanded:
-            points = [QPointF(x - 5, y - 3), QPointF(x + 5, y - 3), QPointF(x, y + 6)]
-        else:
-            points = [QPointF(x - 3, y - 5), QPointF(x + 6, y), QPointF(x - 3, y + 5)]
-        painter.drawPolygon(QPolygonF(points))
-        painter.end()
-
-
-class CollapsibleSection(QWidget):
-    """A section with a clickable header that collapses/expands its content."""
-
-    WINDOWS_COLLAPSED_ARROW_SIZE = 19
-
-    def __init__(
-        self,
-        title: str,
-        parent: QWidget | None = None,
-        expanded: bool = True,
-        header_widgets: list[QWidget] | None = None,
-        *,
-        show_separator: bool = True,
-    ) -> None:
-        super().__init__(parent)
-        # A section should never absorb spare vertical space from its parent.
-        # Its height is determined by the header plus the currently visible
-        # content; any remaining viewport height belongs outside the card.
-        policy = self.sizePolicy()
-        policy.setVerticalPolicy(QSizePolicy.Policy.Maximum)
-        self.setSizePolicy(policy)
-
-        self._expanded = expanded
-        self._animation: QPropertyAnimation | None = None
-
-        # Header row
-        # Keep the header in its own fixed-height widget.  During a collapse,
-        # the content's maximumHeight changes before the parent layout has
-        # necessarily applied the section's new sizeHint.  A bare QHBoxLayout
-        # can absorb that transient spare height and visibly push the header
-        # separator downward for a paint frame.  A fixed-height wrapper keeps
-        # the header geometry stable while the content viewport clips closed.
-        self._header_widget = QWidget()
-        self._header_widget.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Fixed,
-        )
-        header_layout = QHBoxLayout(self._header_widget)
-        header_layout.setContentsMargins(PANEL_PADDING, GAP, PANEL_PADDING, GAP)
-        header_layout.setSpacing(GAP)
-
-        self._arrow = _SectionArrowButton(expanded=expanded)
-        self._arrow.clicked.connect(self.toggle)
-        header_layout.addWidget(self._arrow)
-
-        self._title_label = QLabel(tr('ui.gui.modifications_tab.b_value_b', value0=title))
-        self._title_label.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._title_label.mousePressEvent = lambda _: self.toggle()
-        header_layout.addWidget(self._title_label)
-
-        header_layout.addStretch()
-
-        if header_widgets:
-            for w in header_widgets:
-                header_layout.addWidget(w)
-
-        # --- Content container ---
-        self._content = QWidget()
-        self._content_layout = QVBoxLayout()
-        self._content_layout.setContentsMargins(*PANEL_MARGINS)
-        self._content_layout.setSpacing(GAP)
-        self._content.setLayout(self._content_layout)
-
-        if not expanded:
-            self._content.setMaximumHeight(0)
-
-        # --- Assemble ---
-        main = QVBoxLayout()
-        # Keep the outer border clear of the header and its separator,
-        # including when the content viewport is completely collapsed
-        main.setContentsMargins(1, 1, 1, 1)
-        main.setSpacing(0)
-        main.addWidget(self._header_widget)
-        if show_separator:
-            sep = QFrame()
-            sep.setFrameShape(QFrame.Shape.HLine)
-            sep.setFrameShadow(QFrame.Shadow.Sunken)
-            main.addWidget(sep)
-        main.addWidget(self._content)
-        # Absorb any transient excess section height below the content.  This
-        # is important during collapse because the child maximumHeight can be
-        # updated one event-loop turn before the parent geometry catches up.
-        main.addStretch()
-        self.setLayout(main)
-
-    @override
-    def paintEvent(self, a0: QPaintEvent) -> None:
-        """Draw a rounded-rect card that adapts to dark and light themes."""
-        colors = ThemeManager.panel_colors(self.palette())
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        path = QPainterPath()
-        path.addRoundedRect(rect, 12.0, 12.0)  # MVSDsion: same radius as its other frames
-        painter.fillPath(path, colors.section_background)
-        if glass.theme.active:
-            # Match the table header overlay in both light and dark Glass
-            header = QRectF(rect.left(), rect.top(), rect.width(), self._header_widget.height())
-            header_path = QPainterPath()
-            header_path.addRect(header)
-            header_color = QColor(colors.section_border)
-            header_color.setAlpha(11)
-            painter.fillPath(path.intersected(header_path), header_color)
-        painter.setPen(colors.section_border)
-        painter.drawPath(path)
-        painter.end()
-
-    @property
-    def content_layout(self) -> QVBoxLayout:
-        return self._content_layout
-
-    def add_widget(self, widget: QWidget) -> None:
-        self._content_layout.addWidget(widget)
-
-    def toggle(self) -> None:
-        self._expanded = not self._expanded
-        if not self._expanded:
-            self._content.setMinimumHeight(0)
-        self._arrow.set_expanded(self._expanded)
-
-        # Restart from the currently visible height, not the previous target.
-        # Keep child geometry frozen for BOTH directions: enabling the layout
-        # midway through a reopen squashes its children into the clipped area.
-        current_height = min(self._content.height(), self._content.maximumHeight())
-        if self._animation is not None:
-            self._animation.stop()
-            self._animation.deleteLater()
-
-        full_height = self._content_layout.sizeHint().height()
-        if self._expanded and current_height == 0:
-            # Populate natural child geometry before opening from zero height,
-            # including sections constructed initially collapsed
-            self._content.setMaximumHeight(full_height)
-            self._content.resize(self._content.width(), full_height)
-            self._content_layout.setEnabled(True)
-            self._content_layout.activate()
-
-        self._content_layout.setEnabled(False)
-        self._content.setMaximumHeight(current_height)
-        self._animation = QPropertyAnimation(self._content, b'maximumHeight', self)
-        self._animation.setDuration(200)
-        self._animation.setEasingCurve(QEasingCurve.Type.InOutQuad)
-        self._animation.setStartValue(current_height)
-        self._animation.setEndValue(full_height if self._expanded else 0)
-        self._animation.finished.connect(
-            self._finish_expand if self._expanded else self._finish_collapse
-        )
-        self._animation.start()
-
-    def _finish_expand(self) -> None:
-        self._content.setMaximumHeight(16777215)
-        self._content_layout.setEnabled(True)
-        self._content_layout.activate()
-        self._content.setMinimumHeight(self._content_layout.sizeHint().height())
-        self.updateGeometry()
-        parent = self.parentWidget()
-        if parent is not None and (parent_layout := parent.layout()) is not None:
-            parent_layout.invalidate()
-            parent_layout.activate()
-
-    def _finish_collapse(self) -> None:
-        # Restore layout updates after clipping has fully closed
-        self._content_layout.setEnabled(True)
-        self._content_layout.activate()
-        self.updateGeometry()
-        parent = self.parentWidget()
-        if parent is not None:
-            parent_layout = parent.layout()
-            if parent_layout is not None:
-                parent_layout.invalidate()
-                parent_layout.activate()
-
-
-# NoWheelSpinBox — QSpinBox that ignores mouse wheel events
-
-
-class NoWheelSpinBox(QSpinBox):
-    """QSpinBox that ignores wheel events to prevent accidental value changes."""
-
-    @override
-    def wheelEvent(self, e: QWheelEvent) -> None:
-        e.ignore()
-
-
-class NoWheelSlider(QSlider):
-    """QSlider that ignores wheel events to prevent accidental value changes."""
-
-    @override
-    def wheelEvent(self, e: QWheelEvent) -> None:
-        e.ignore()
-
-
-# DropdownComboBox — native rendering shared with every other selector
-
-
-class DropdownComboBox(QComboBox):
-    """A standard combo box that does not change selection on wheel scroll."""
-
-    @override
-    def wheelEvent(self, e: QWheelEvent) -> None:
-        e.ignore()
-
-
-class CompactBooleanComboBox(QComboBox):
-    """A borderless True/False selector that blends into a table cell."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setProperty('compactCell', 'true')
-
-    @override
-    def wheelEvent(self, e: QWheelEvent) -> None:
-        e.ignore()
-
-    @override
-    def paintEvent(self, e: QPaintEvent) -> None:
-        if glass.theme.active:
-            super().paintEvent(e)
-            return
-        painter = QPainter(self)
-        # The editor overlaps a table item that still paints its own text
-        # Keep the entire editor opaque even when its popup owns focus
-        painter.fillRect(self.rect(), self.palette().base())
-        if self.hasFocus() or self.underMouse():
-            painter.fillRect(self.rect(), self.palette().alternateBase())
-        painter.setPen(self.palette().text().color())
-        painter.drawText(
-            self.rect().adjusted(4, 0, -18, 0),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            self.currentText(),
-        )
-        arrow_x = self.width() - 10
-        arrow_y = self.height() // 2
-        painter.drawLine(arrow_x - 3, arrow_y - 1, arrow_x, arrow_y + 2)
-        painter.drawLine(arrow_x, arrow_y + 2, arrow_x + 3, arrow_y - 1)
-
-
 def _style_fastflag_text_editor(editor: QLineEdit) -> None:
     """Cover the underlying table text and align inline edits with their row."""
     editor.setFrame(False)
@@ -1000,7 +735,7 @@ class FastFlagValueDelegate(QStyledItemDelegate):
             or ''
         ).strip()
         if name.startswith(self._BOOLEAN_FLAG_PREFIXES):
-            editor = CompactBooleanComboBox(parent)
+            editor = CompactCellComboBox(parent)
             editor.addItem(tr('ui.gui.modifications_tab.true'), 'True')
             editor.addItem(tr('ui.gui.modifications_tab.false'), 'False')
             editor.activated.connect(partial(self._commit_and_close_boolean_editor, editor))
@@ -1124,7 +859,7 @@ class ModRowWidget(QWidget):
 
         # Status badge — keep the compact English baseline but allow longer translations.
         self._status_label = QLabel(tr('ui.gui.modifications_tab.not_set'))
-        self._status_label.setStyleSheet(_STATUS_STYLES['not_set'])
+        _style_status(self._status_label, 'not_set')
         _ensure_text_width(self._status_label, 72)
         layout.addWidget(self._status_label)
 
@@ -1214,8 +949,6 @@ class ModRowWidget(QWidget):
 
     def _check_for_orphaned_stash(self) -> None:
         """Show a warning if a stash file exists but Fleasion has no active record."""
-        from fleasion.modifications.manager import MOD_ORIGINALS_DIR
-
         roblox_dirs = self._manager.roblox_dirs
         if not roblox_dirs:
             return
@@ -1249,7 +982,7 @@ class ModRowWidget(QWidget):
             'orphaned_stash': tr('modifications.status.external_modified'),
         }
         self._status_label.setText(labels.get(display_status, display_status))
-        self._status_label.setStyleSheet(_STATUS_STYLES.get(display_status, ''))
+        _style_status(self._status_label, display_status)
         _ensure_text_width(self._status_label, 72)
 
         if status == 'error':
@@ -1519,18 +1252,17 @@ class ModPreviewDialog(QDialog):
         self.setLayout(layout)
 
     def _build_mesh_preview(self, data: bytes, mode: str) -> QWidget:
-        from fleasion.cache.mesh_processing import convert as convert_mesh
-
-        obj_text = convert_mesh(data)
-        if not obj_text:
+        try:
+            obj = mesh.to_obj(data)
+            geometry = mesh.Geometry.read(data)
+        except mesh.MeshError:
             return QLabel(tr('ui.gui.modifications_tab.could_not_convert_mesh_for_preview'))
         if mode == 'mod':
-            self._mod_converted_bytes = obj_text.encode()
+            self._mod_converted_bytes = obj
             self._mod_converted_ext = '.obj'
-        from fleasion.cache.obj_viewer import ObjViewerPanel
 
-        viewer = ObjViewerPanel()
-        viewer.load_obj(obj_text)
+        viewer = ScenePreview()
+        viewer.show_geometry(geometry)
         return viewer
 
     def _build_audio_preview(self, data: bytes) -> QWidget:
@@ -1538,7 +1270,6 @@ class ModPreviewDialog(QDialog):
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
             tmp.write(data)
             tmp_path = tmp.name
-        from fleasion.cache.audio_player import AudioPlayerWidget
 
         return AudioPlayerWidget(tmp_path)
 
@@ -1547,8 +1278,6 @@ class ModPreviewDialog(QDialog):
         try:
             parsed = json.loads(decoded)
         except ValueError:
-            from fleasion.cache.font_viewer import FontViewerWidget
-
             return FontViewerWidget(data)
         viewer = QTextEdit()
         viewer.setReadOnly(True)
@@ -1583,9 +1312,12 @@ class ModPreviewDialog(QDialog):
             label = QLabel()
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             display_bytes = data
-            ktx_payload = strip_prefixed_ktx(data)
+            ktx_payload = texture.strip_ktx_prefix(data)
             if ktx_payload is not None:
-                converted = ktx_to_png(ktx_payload)
+                try:
+                    converted = texture.ktx_to_png(ktx_payload)
+                except texture.TextureError:
+                    converted = None
                 if converted:
                     display_bytes = converted
                     if mode == 'mod':
@@ -1606,8 +1338,6 @@ class ModPreviewDialog(QDialog):
                     or data[:6] in {b'GIF87a', b'GIF89a'}
                 )
                 if not is_raw_image:
-                    from fleasion.modifications.dds_to_png import tex_to_png_bytes
-
                     converted = tex_to_png_bytes(data)
                     if converted:
                         display_bytes = converted
@@ -1672,8 +1402,6 @@ class ModPreviewDialog(QDialog):
 
     def _load_data(self, mode: str) -> bytes | None:
         """Load file bytes for preview. mode='mod' or 'original'."""
-        from fleasion.modifications.manager import MOD_ORIGINALS_DIR
-
         if not self._manager.roblox_dirs:
             return None
         roblox_dir = self._manager.roblox_dirs[0]
@@ -1795,7 +1523,7 @@ class CustomFFlagWarningDialog(QDialog):
 
         layout = QVBoxLayout(self)
         title = QLabel(tr('ui.gui.modifications_tab.b_custom_fastflags_can_get_your_roblox'))
-        title.setStyleSheet('color: #d9534f; font-size: 15px;')
+        style_text(title, tone='error', pixel_size=15)
         layout.addWidget(title)
 
         message = QLabel(tr('ui.gui.modifications_tab.roblox_only_permits_a_small_allowlist_of'))
@@ -2086,10 +1814,10 @@ class FFlagBrowserDialog(QDialog):
         self,
         parent: QWidget | None = None,
         *,
-        config_manager: ConfigManager | None = None,
+        app_config: AppConfig | None = None,
     ) -> None:
         super().__init__(parent)
-        self._config_manager = config_manager
+        self._app_config = app_config
         self.setWindowTitle(tr('ui.gui.modifications_tab.browse_roblox_fastflags'))
         self.setMinimumSize(820, 580)
         # ``None`` means no current PCDesktopClient value was retrieved
@@ -2136,7 +1864,10 @@ class FFlagBrowserDialog(QDialog):
         )
         self._source_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self._source_mode.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        if getattr(self._config_manager, 'fflag_browser_source', 'public') == 'client':
+        if (
+            self._app_config is not None
+            and self._app_config.layout.fflag_browser_source == 'client'
+        ):
             self._source_mode.setCurrentIndex(1)
         self._fit_source_width()
         self._source_mode.currentIndexChanged.connect(self._on_source_changed)
@@ -2167,7 +1898,7 @@ class FFlagBrowserDialog(QDialog):
         layout.addLayout(controls)
 
         self._count = QLabel(tr('ui.gui.modifications_tab.retrieving_fastflags'))
-        self._count.setStyleSheet('color: #999;')
+        style_text(self._count, tone='muted')
         layout.addWidget(self._count)
 
         self._table = QTableWidget(0, 2)
@@ -2288,8 +2019,8 @@ class FFlagBrowserDialog(QDialog):
                     self._source_mode.setCurrentIndex(0)
                 self._choose_exe_button.setVisible(False)
                 local = False
-        if self._config_manager is not None:
-            self._config_manager.fflag_browser_source = (
+        if self._app_config is not None:
+            self._app_config.layout.fflag_browser_source = (
                 'public' if self._source_mode.currentData() == 'public' else 'client'
             )
         self._table.setHorizontalHeaderLabels(
@@ -2352,9 +2083,7 @@ class FFlagBrowserDialog(QDialog):
         self._apply_flags(flags)
 
     @staticmethod
-    def scan_installed_client(
-        binary: ClientBinary, force: bool
-    ) -> tuple[StaticFlagCatalog, bool]:
+    def scan_installed_client(binary: ClientBinary, force: bool) -> tuple[StaticFlagCatalog, bool]:
         """Load an unchanged cached snapshot or rescan the selected Player."""
         cached = None if force else load_scan(binary.client)
         if cached is not None and scan_is_current(cached, binary):
@@ -2653,7 +2382,7 @@ class FFlagBrowserDialog(QDialog):
         self._cache_loaded = False
         self._refresh_button.setEnabled(False)
         self._count.setText(tr('ui.gui.modifications_tab.retrieving_fastflags'))
-        self._count.setStyleSheet('color: #999;')
+        style_text(self._count, tone='muted')
         threading.Thread(target=self._fetch_flags, daemon=True).start()
 
     @classmethod
@@ -2753,7 +2482,7 @@ class FFlagBrowserDialog(QDialog):
     def _show_load_error(self, message: str) -> None:
         self._refresh_button.setEnabled(True)
         self._count.setText(message)
-        self._count.setStyleSheet('color: #ef8f8f;')
+        style_text(self._count, tone='error')
 
     def _filter_rows(self, *_args: object) -> None:
         query = self._search.text().strip().casefold()
@@ -2786,7 +2515,7 @@ class FFlagBrowserDialog(QDialog):
                         client=catalog.label,
                     )
                 )
-                self._count.setStyleSheet('color: #999;')
+                style_text(self._count, tone='muted')
                 self._update_selection_button()
                 return
             if self._local_catalog is not None:
@@ -2798,7 +2527,7 @@ class FFlagBrowserDialog(QDialog):
                         hinted=f'{self._local_catalog.hinted:,}',
                     )
                 )
-                self._count.setStyleSheet('color: #999;')
+                style_text(self._count, tone='muted')
                 self._update_selection_button()
                 return
             no_pc_value_count = sum(value is None for value in self._flags.values())
@@ -2819,7 +2548,7 @@ class FFlagBrowserDialog(QDialog):
                     value3='',
                 )
             )
-            self._count.setStyleSheet('color: #999;')
+            style_text(self._count, tone='muted')
         self._update_selection_button()
 
     def _populate_table(self) -> None:
@@ -2929,7 +2658,8 @@ class WindowsHotkeyCaptureDialog(QDialog):
         label.setWordWrap(True)
         layout.addWidget(label)
         self._preview = QLabel(tr('ui.gui.modifications_tab.waiting_for_a_key_combination'))
-        self._preview.setStyleSheet('color: #999; padding: 10px 0;')
+        style_text(self._preview, tone='muted')
+        self._preview.setContentsMargins(0, 10, 0, 10)
         layout.addWidget(self._preview)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
@@ -2952,13 +2682,6 @@ class WindowsHotkeyCaptureDialog(QDialog):
 
     @classmethod
     def _modifier_mask(cls, modifiers: Qt.KeyboardModifier) -> int:
-        from fleasion.gui.windows_hotkeys import (
-            MOD_ALT,
-            MOD_CTRL,
-            MOD_SHIFT,
-            MOD_WIN,
-        )
-
         qt_modifiers = cls._enum_value(modifiers)
         result = 0
         if qt_modifiers & 0x02000000:
@@ -2973,8 +2696,6 @@ class WindowsHotkeyCaptureDialog(QDialog):
 
     @staticmethod
     def _event_binding(event: QKeyEvent, modifiers: int) -> _HotkeyBinding | None:
-        from fleasion.gui.windows_hotkeys import modifier_mask_for_virtual_key
-
         scan_code = int(event.nativeScanCode())
         virtual_key = int(event.nativeVirtualKey())
         if not 0 < scan_code <= 0xFF:
@@ -3011,13 +2732,6 @@ class WindowsHotkeyCaptureDialog(QDialog):
 
     @staticmethod
     def _modifier_preview(modifiers: int) -> str:
-        from fleasion.gui.windows_hotkeys import (
-            MOD_ALT,
-            MOD_CTRL,
-            MOD_SHIFT,
-            MOD_WIN,
-        )
-
         labels = [
             label
             for flag, label in (
@@ -3045,8 +2759,6 @@ class WindowsHotkeyCaptureDialog(QDialog):
             self._preview.setText(tr('ui.gui.modifications_tab.that_key_could_not_be_read_as'))
             return
         if key in self._MODIFIER_KEYS:
-            from fleasion.gui.windows_hotkeys import modifier_mask_for_virtual_key
-
             self._pending_modifier = binding
             self._pending_modifier_key = key
             self._preview.setText(
@@ -3137,7 +2849,8 @@ class LinuxHotkeyCaptureDialog(QDialog):
         label.setWordWrap(True)
         layout.addWidget(label)
         self._preview = QLabel(tr('ui.gui.modifications_tab.waiting_for_a_key_combination'))
-        self._preview.setStyleSheet('color: #999; padding: 10px 0;')
+        style_text(self._preview, tone='muted')
+        self._preview.setContentsMargins(0, 10, 0, 10)
         layout.addWidget(self._preview)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         clear_button = buttons.addButton(
@@ -3160,8 +2873,6 @@ class LinuxHotkeyCaptureDialog(QDialog):
         self.accept()
 
     def _key_pressed(self, code: int, modifiers: int) -> None:
-        from fleasion.gui.linux_hotkeys import modifier_mask_for_evdev_code
-
         # Raw evdev sees the dialog controls too. Only Clear and Cancel arm
         # this suppression; every other mouse button remains bindable. Delay
         # button capture a moment so Qt has time to deliver a Clear/Cancel
@@ -3229,10 +2940,8 @@ class LinuxHotkeyCaptureDialog(QDialog):
 
 def _format_hotkey_binding(binding: _HotkeyBinding | None) -> str:
     if sys.platform.startswith('linux'):
-        from fleasion.gui.linux_hotkeys import binding_text
-    else:
-        from fleasion.gui.windows_hotkeys import binding_text
-    return binding_text(binding)
+        return linux_hotkeys.binding_text(binding)
+    return windows_hotkeys.binding_text(binding)
 
 
 class FastFlagActionEditorDialog(QDialog):
@@ -3677,13 +3386,13 @@ class CustomFFlagEditor(QWidget):
 
     def __init__(
         self,
-        config_manager: ConfigManager | None = None,
+        app_config: AppConfig | None = None,
         proxy_master: ProxyMaster | None = None,
         parent: QWidget | None = None,
         hotkey_controller: CustomFFlagHotkeyController | None = None,
     ) -> None:
         super().__init__(parent)
-        self._config = config_manager
+        self._config = app_config
         self._proxy_master = proxy_master
         self._windows_keybinds = sys.platform == 'win32'
         self._linux_keybinds = sys.platform.startswith('linux')
@@ -3693,28 +3402,19 @@ class CustomFFlagEditor(QWidget):
         self._hotkey_controller: CustomFFlagHotkeyController | None = None
         self._owns_hotkey_controller = False
         if self._windows_keybinds:
-            from fleasion.gui.windows_hotkeys import (
-                WindowsCustomFFlagHotkeyController,
-            )
-
             self._hotkey_controller = hotkey_controller
             if self._hotkey_controller is None:
                 self._hotkey_controller = WindowsCustomFFlagHotkeyController(
-                    config_manager, proxy_master, self
+                    app_config.settings if app_config else None, proxy_master, self
                 )
                 self._owns_hotkey_controller = True
             self._hotkey_service = self._hotkey_controller.service
             self._hotkey_controller.toggled.connect(self._on_hotkey_toggled)
         elif self._linux_keybinds:
-            from fleasion.gui.linux_hotkeys import (
-                LinuxCustomFFlagHotkeyController,
-                LinuxHotkeyService,
-            )
-
             self._hotkey_controller = hotkey_controller
             if self._hotkey_controller is None:
                 self._hotkey_controller = LinuxCustomFFlagHotkeyController(
-                    config_manager, proxy_master, self
+                    app_config.settings if app_config else None, proxy_master, self
                 )
                 self._owns_hotkey_controller = True
             self._hotkey_service = self._hotkey_controller.service
@@ -3745,7 +3445,7 @@ class CustomFFlagEditor(QWidget):
 
     def _maybe_scan_missing_client_cache(self) -> None:
         """Scan only when an orange custom name needs an uncached client inventory."""
-        flags = getattr(self._config, 'custom_fflags', {}) if self._config else {}
+        flags: Mapping[str, str] = self._config.settings.custom_fflags if self._config else {}
         if (
             not flags
             or self._known_flag_names is None
@@ -3794,7 +3494,7 @@ class CustomFFlagEditor(QWidget):
         """Fetch current browser data only with custom FastFlags active and cache stale."""
         self._reload_known_flag_names()
         self._maybe_scan_missing_client_cache()
-        if not (self._config and getattr(self._config, 'custom_fflags_enabled', False)):
+        if not (self._config and self._config.settings.custom_fflags_enabled):
             return
         if FFlagBrowserDialog.cache_is_current():
             return
@@ -3848,7 +3548,7 @@ class CustomFFlagEditor(QWidget):
 
         self._enable_toggle = QCheckBox(tr('ui.gui.modifications_tab.enable_custom_fastflags'))
         self._enable_toggle.setChecked(
-            bool(self._config and getattr(self._config, 'custom_fflags_enabled', False))
+            bool(self._config and self._config.settings.custom_fflags_enabled)
         )
         self._enable_toggle.toggled.connect(self._on_enabled_toggled)
         self._enable_toggle.setEnabled(self._config is not None and self._proxy_master is not None)
@@ -3865,7 +3565,7 @@ class CustomFFlagEditor(QWidget):
                 else tr('ui.gui.modifications_tab.double_click_a_keybind_cell_to_assign_2')
             )
             hotkey_help.setWordWrap(True)
-            hotkey_help.setStyleSheet('color: #999;')
+            style_text(hotkey_help, tone='muted')
             layout.addWidget(hotkey_help)
 
         self._search = QLineEdit()
@@ -3873,19 +3573,15 @@ class CustomFFlagEditor(QWidget):
         self._search.textChanged.connect(self._filter_rows)
         layout.addWidget(self._search)
 
-        column_count = 4 if self._hotkeys_supported else 2
+        column_count = 4 if self._hotkeys_supported else 3
         self._table = QTableWidget(0, column_count)
         base_headers = [
             tr('modifications.table.name'),
             tr('modifications.table.value'),
         ]
+        base_headers.append(tr('modifications.table.status'))
         if self._hotkeys_supported:
-            base_headers.extend(
-                [
-                    tr('modifications.table.status'),
-                    tr('modifications.table.keybind'),
-                ]
-            )
+            base_headers.append(tr('modifications.table.keybind'))
         self._table.setHorizontalHeaderLabels(base_headers)
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
@@ -4034,23 +3730,23 @@ class CustomFFlagEditor(QWidget):
         viewport_width = min(table.viewport().width(), frame_width)
         if viewport_width <= 0:
             return
-        reserved = 0
+        metrics = table.fontMetrics()
+        checkbox_width = table.style().pixelMetric(QStyle.PixelMetric.PM_IndicatorWidth)
+        status_width = max(
+            135,
+            checkbox_width
+            + 28
+            + max(
+                metrics.horizontalAdvance(tr('ui.gui.modifications_tab.enabled')),
+                metrics.horizontalAdvance('Disabled'),
+            ),
+        )
+        table.setColumnWidth(2, status_width)
+        reserved = status_width
         if self._hotkeys_supported:
-            metrics = table.fontMetrics()
-            checkbox_width = table.style().pixelMetric(QStyle.PixelMetric.PM_IndicatorWidth)
-            status_width = max(
-                135,
-                checkbox_width
-                + 28
-                + max(
-                    metrics.horizontalAdvance(tr('ui.gui.modifications_tab.enabled')),
-                    metrics.horizontalAdvance('Disabled'),
-                ),
-            )
             keybind_width = 175
-            table.setColumnWidth(2, status_width)
             table.setColumnWidth(3, keybind_width)
-            reserved = status_width + keybind_width
+            reserved += keybind_width
         flexible_width = max(0, viewport_width - reserved)
         name_width = flexible_width * 3 // 5
         table.setColumnWidth(0, name_width)
@@ -4080,7 +3776,7 @@ class CustomFFlagEditor(QWidget):
             log_buffer.log(
                 'FastFlags', f'Loaded {len(self._known_flag_names):,} cached names for warnings'
             )
-        flags = dict(getattr(self._config, 'custom_fflags', {}) or {}) if self._config else {}
+        flags = dict(self._config.settings.custom_fflags) if self._config else {}
         if len(flags) > self._VIRTUAL_THRESHOLD:
             self._virtual_active = True
             self._virtual_flags = flags
@@ -4165,19 +3861,19 @@ class CustomFFlagEditor(QWidget):
                 else:
                     self._set_value_editor(row, name, str(value or ''))
 
+                status_item = QTableWidgetItem(tr('ui.gui.modifications_tab.enabled'))
+                status_item.setFlags(
+                    (status_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    & ~Qt.ItemFlag.ItemIsEditable
+                )
+                disabled = name in (
+                    disabled_folders if kind == _FFLAG_ROW_FOLDER else disabled_flags
+                )
+                status_item.setCheckState(
+                    Qt.CheckState.Unchecked if disabled else Qt.CheckState.Checked
+                )
+                self._table.setItem(row, 2, status_item)
                 if self._hotkeys_supported:
-                    status_item = QTableWidgetItem(tr('ui.gui.modifications_tab.enabled'))
-                    status_item.setFlags(
-                        (status_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                        & ~Qt.ItemFlag.ItemIsEditable
-                    )
-                    disabled = name in (
-                        disabled_folders if kind == _FFLAG_ROW_FOLDER else disabled_flags
-                    )
-                    status_item.setCheckState(
-                        Qt.CheckState.Unchecked if disabled else Qt.CheckState.Checked
-                    )
-                    self._table.setItem(row, 2, status_item)
                     bindings = folder_bindings if kind == _FFLAG_ROW_FOLDER else flag_bindings
                     keybind_item = QTableWidgetItem(self._keybind_text(bindings.get(name)))
                     keybind_item.setFlags(keybind_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
@@ -4262,39 +3958,27 @@ class CustomFFlagEditor(QWidget):
             self._loading = was_loading
 
     def _disabled_flag_names(self) -> set[str]:
-        return set(getattr(self._config, 'custom_fflag_disabled', []) or [])
+        return set(self._config.settings.custom_fflag_disabled) if self._config else set()
 
     def _folders(self) -> dict[str, list[str]]:
-        raw: object = getattr(self._config, 'custom_fflag_folders', {})
-        if not _is_object_dict(raw):
+        if self._config is None:
             return {}
-        folders: dict[str, list[str]] = {}
-        for raw_folder, raw_names in raw.items():
-            if not isinstance(raw_folder, str) or not _is_object_collection(raw_names):
-                continue
-            folders[raw_folder] = [str(name) for name in raw_names]
-        return folders
+        return {
+            folder: list(names)
+            for folder, names in self._config.settings.custom_fflag_folders.items()
+        }
 
     def _disabled_folder_names(self) -> set[str]:
-        raw: object = getattr(self._config, 'custom_fflag_disabled_folders', [])
-        if not _is_object_collection(raw):
-            return set()
-        return {str(name) for name in raw}
+        return set(self._config.settings.custom_fflag_disabled_folders) if self._config else set()
 
     def _folder_keybinds(self) -> _HotkeyBindings:
-        raw: object = getattr(self._config, 'custom_fflag_folder_keybinds', {})
-        return raw if _is_hotkey_bindings(raw) else {}
+        return dict(self._config.settings.custom_fflag_folder_keybinds) if self._config else {}
 
     def _keybinds(self) -> _HotkeyBindings:
-        empty_bindings: _HotkeyBindings = {}
-        bindings: object = (
-            getattr(self._config, 'custom_fflag_keybinds', empty_bindings) or empty_bindings
-        )
-        return bindings if _is_hotkey_bindings(bindings) else empty_bindings
+        return dict(self._config.settings.custom_fflag_keybinds) if self._config else {}
 
     def _custom_actions(self) -> _FastFlagActions:
-        raw: object = getattr(self._config, 'custom_fflag_actions', {})
-        return _fastflag_actions(raw)
+        return _fastflag_actions(self._config.settings.custom_fflag_actions) if self._config else {}
 
     @staticmethod
     def _keybind_text(binding: _HotkeyBinding | None) -> str:
@@ -4313,15 +3997,15 @@ class CustomFFlagEditor(QWidget):
         return item is not None and item.checkState() == Qt.CheckState.Checked
 
     def _save_hotkey_settings(self) -> None:
-        if not self._hotkeys_supported or self._config is None or self._loading:
+        if self._config is None or self._loading:
             return
         if self._virtual_active:
             virtual_disabled = sorted(self._virtual_model.disabled_flags)
             virtual_disabled_folders = sorted(self._virtual_model.disabled_folders)
             if virtual_disabled != sorted(self._disabled_flag_names()):
-                self._config.custom_fflag_disabled = virtual_disabled
+                self._config.settings.custom_fflag_disabled = virtual_disabled
             if virtual_disabled_folders != sorted(self._disabled_folder_names()):
-                self._config.custom_fflag_disabled_folders = virtual_disabled_folders
+                self._config.settings.custom_fflag_disabled_folders = virtual_disabled_folders
             self._update_status()
             return
         disabled: set[str] = set()
@@ -4337,9 +4021,9 @@ class CustomFFlagEditor(QWidget):
         disabled_names = sorted(disabled)
         disabled_folder_names = sorted(disabled_folders)
         if disabled_names != sorted(self._disabled_flag_names()):
-            self._config.custom_fflag_disabled = disabled_names
+            self._config.settings.custom_fflag_disabled = disabled_names
         if disabled_folder_names != sorted(self._disabled_folder_names()):
-            self._config.custom_fflag_disabled_folders = disabled_folder_names
+            self._config.settings.custom_fflag_disabled_folders = disabled_folder_names
         # Status toggles do not change interception routes or hotkey bindings.
         # Runtime flag reads pick up the saved state directly.
         self._update_status()
@@ -4353,26 +4037,26 @@ class CustomFFlagEditor(QWidget):
             for folder, members in current_folders.items()
         }
         if folders != current_folders:
-            self._config.custom_fflag_folders = folders
-        if not self._hotkeys_supported:
-            return
+            self._config.settings.custom_fflag_folders = folders
         folder_names = set(folders)
         disabled = sorted(self._disabled_flag_names() & names)
         current_disabled = sorted(self._disabled_flag_names())
         if disabled != current_disabled:
-            self._config.custom_fflag_disabled = disabled
+            self._config.settings.custom_fflag_disabled = disabled
         disabled_folders = sorted(self._disabled_folder_names() & folder_names)
         current_disabled_folders = sorted(self._disabled_folder_names())
         if disabled_folders != current_disabled_folders:
-            self._config.custom_fflag_disabled_folders = disabled_folders
+            self._config.settings.custom_fflag_disabled_folders = disabled_folders
+        if not self._hotkeys_supported:
+            return
         bindings = {name: spec for name, spec in self._keybinds().items() if name in names}
         if bindings != self._keybinds():
-            self._config.custom_fflag_keybinds = bindings
+            self._config.settings.custom_fflag_keybinds = bindings
         folder_bindings = {
             name: spec for name, spec in self._folder_keybinds().items() if name in folder_names
         }
         if folder_bindings != self._folder_keybinds():
-            self._config.custom_fflag_folder_keybinds = folder_bindings
+            self._config.settings.custom_fflag_folder_keybinds = folder_bindings
         if sync_hotkeys:
             self._sync_hotkeys()
 
@@ -4380,9 +4064,7 @@ class CustomFFlagEditor(QWidget):
         if self._hotkey_controller is not None:
             self._hotkey_controller.sync()
         elif self._hotkey_service is not None:
-            feature_enabled = bool(
-                self._config and getattr(self._config, 'custom_fflags_enabled', False)
-            )
+            feature_enabled = bool(self._config and self._config.settings.custom_fflags_enabled)
             bindings = dict(self._keybinds())
             bindings.update(
                 {f'folder:{name}': spec for name, spec in self._folder_keybinds().items()}
@@ -4403,11 +4085,10 @@ class CustomFFlagEditor(QWidget):
             return service
 
         first_attempt = bool(
-            self._config is not None
-            and not getattr(self._config, 'linux_fflag_keybind_setup_prompted', False)
+            self._config is not None and not self._config.state.linux_fflag_keybind_setup_prompted
         )
         if self._config is not None and first_attempt:
-            self._config.linux_fflag_keybind_setup_prompted = True
+            self._config.state.linux_fflag_keybind_setup_prompted = True
 
         detail = getattr(
             self._hotkey_service,
@@ -4418,7 +4099,7 @@ class CustomFFlagEditor(QWidget):
             self._status.setText(
                 tr('ui.gui.modifications_tab.linux_global_keybinds_need_access_to_dev')
             )
-            self._status.setStyleSheet('color: #ffcc66;')
+            style_text(self._status, tone='warning')
             log_buffer.log('CustomFFlags', f'Linux keybind capture unavailable: {detail}')
             return None
 
@@ -4441,8 +4122,6 @@ class CustomFFlagEditor(QWidget):
         if prompt.clickedButton() != setup_button:
             return None
         try:
-            from fleasion.gui.linux_hotkeys import launch_permission_setup
-
             launch_permission_setup()
         except OSError as exc:
             QMessageBox.warning(
@@ -4493,16 +4172,16 @@ class CustomFFlagEditor(QWidget):
         if binding is None:
             bindings.pop(name, None)
             if is_folder:
-                config.custom_fflag_folder_keybinds = bindings
+                config.settings.custom_fflag_folder_keybinds = bindings
             else:
-                config.custom_fflag_keybinds = bindings
+                config.settings.custom_fflag_keybinds = bindings
             self._load_flags()
             return
         bindings[name] = binding
         if is_folder:
-            config.custom_fflag_folder_keybinds = bindings
+            config.settings.custom_fflag_folder_keybinds = bindings
         else:
-            config.custom_fflag_keybinds = bindings
+            config.settings.custom_fflag_keybinds = bindings
         self._load_flags()
 
     def _toggle_flag_from_hotkey(self, name: str) -> None:
@@ -4546,7 +4225,7 @@ class CustomFFlagEditor(QWidget):
                     members[index] = name
                     changed_folders = True
         if changed_folders:
-            self._config.custom_fflag_folders = folders
+            self._config.settings.custom_fflag_folders = folders
         self._save_table()
 
     def _on_virtual_status_changed(self, _kind: str, _name: str, _enabled: bool) -> None:
@@ -4564,7 +4243,7 @@ class CustomFFlagEditor(QWidget):
     def _on_cell_changed(self, row: int, column: int) -> None:
         if self._loading:
             return
-        if self._hotkeys_supported and column == 2:
+        if column == 2:
             self._save_hotkey_settings()
             return
         if column == 0 and self._row_kind(row) == _FFLAG_ROW_FLAG:
@@ -4612,7 +4291,7 @@ class CustomFFlagEditor(QWidget):
         if self._loading or self._config is None:
             return
         flags = self._flags_from_table()
-        self._config.custom_fflags = flags
+        self._config.settings.custom_fflags = flags
         self._prune_hotkey_settings(set(flags))
         self._update_status()
         self._maybe_scan_missing_client_cache()
@@ -4634,10 +4313,8 @@ class CustomFFlagEditor(QWidget):
         disabled = self._disabled_flag_names()
         for folder in self._disabled_folder_names():
             disabled.update(self._folders().get(folder, []))
-        active_count = (
-            count - sum(name in flags for name in disabled) if self._hotkeys_supported else count
-        )
-        enabled = bool(self._config and getattr(self._config, 'custom_fflags_enabled', False))
+        active_count = count - sum(name in flags for name in disabled)
+        enabled = bool(self._config and self._config.settings.custom_fflags_enabled)
         if enabled:
             self._status.setText(
                 tr(
@@ -4646,7 +4323,7 @@ class CustomFFlagEditor(QWidget):
                     value1=count,
                 )
             )
-            self._status.setStyleSheet('color: #67c587;')
+            style_text(self._status, tone='success')
         else:
             self._status.setText(
                 tr(
@@ -4654,7 +4331,7 @@ class CustomFFlagEditor(QWidget):
                     value0=count,
                 )
             )
-            self._status.setStyleSheet('color: #999;')
+            style_text(self._status, tone='muted')
 
     def _refresh_proxy_hosts(self) -> None:
         if self._proxy_master is None:
@@ -4668,16 +4345,16 @@ class CustomFFlagEditor(QWidget):
         if self._config is None or self._proxy_master is None:
             return
 
-        if checked and not self._config.custom_fflags_warning_accepted:
+        if checked and not self._config.state.custom_fflags_warning_accepted:
             warning = CustomFFlagWarningDialog(self)
             if warning.exec() != QDialog.DialogCode.Accepted:
                 with QSignalBlocker(self._enable_toggle):
                     self._enable_toggle.setChecked(False)
                 self._update_status()
                 return
-            self._config.custom_fflags_warning_accepted = True
+            self._config.state.custom_fflags_warning_accepted = True
 
-        self._config.custom_fflags_enabled = checked
+        self._config.settings.custom_fflags_enabled = checked
         if checked:
             self.prefetch_flag_catalog_if_needed()
         self._sync_hotkeys()
@@ -4693,7 +4370,7 @@ class CustomFFlagEditor(QWidget):
         name_edit.setMinimumWidth(500)
         value_edit = QLineEdit()
         value_edit.setMinimumWidth(500)
-        value_combo = CompactBooleanComboBox()
+        value_combo = CompactCellComboBox()
         value_combo.addItem(tr('ui.gui.modifications_tab.true'), 'True')
         value_combo.addItem(tr('ui.gui.modifications_tab.false'), 'False')
         value_stack = QStackedWidget()
@@ -4735,7 +4412,7 @@ class CustomFFlagEditor(QWidget):
         self._reload_known_flag_names()
 
     def _browse_fflags(self) -> None:
-        dialog = FFlagBrowserDialog(self, config_manager=self._config)
+        dialog = FFlagBrowserDialog(self, app_config=self._config)
         dialog.flags_loaded.connect(self._on_browser_inventory_loaded)
         self._reload_known_flag_names()
         result = dialog.exec()
@@ -4749,7 +4426,7 @@ class CustomFFlagEditor(QWidget):
     def _set_flags(self, flags: dict[str, str]) -> None:
         if self._config is None:
             return
-        self._config.custom_fflags = flags
+        self._config.settings.custom_fflags = flags
         self._prune_hotkey_settings(set(flags), sync_hotkeys=False)
         # Flag values are consumed directly from settings; only the master
         # enable toggle changes the interception route set.
@@ -4757,8 +4434,6 @@ class CustomFFlagEditor(QWidget):
         self._maybe_scan_missing_client_cache()
 
     def _import_mapping(self, payload: object) -> None:
-        from fleasion.proxy.addons.custom_fflags import normalize_custom_fflags
-
         if not _is_object_dict(payload):
             raise ValueError(tr('modifications.fastflag.import_root_must_be_object'))
         normalized = normalize_custom_fflags(payload)
@@ -4840,7 +4515,7 @@ class CustomFFlagEditor(QWidget):
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        self._config.custom_fflag_actions = dialog.action_definitions
+        self._config.settings.custom_fflag_actions = fflags.fflag_actions(dialog.action_definitions)
         self._sync_hotkeys()
 
     def _ordered_flag_rows(self, flags: dict[str, str]) -> list[tuple[str, str]]:
@@ -4940,7 +4615,7 @@ class CustomFFlagEditor(QWidget):
                 for members in folders.values():
                     with contextlib.suppress(ValueError):
                         members.remove(name)
-        self._config.custom_fflag_folders = folders
+        self._config.settings.custom_fflag_folders = folders
         self._set_flags(flags)
 
     def _selected_flag_names(self) -> list[str]:
@@ -4984,7 +4659,7 @@ class CustomFFlagEditor(QWidget):
         for members in folders.values():
             members[:] = [member for member in members if member not in selected]
         folders[name] = selected
-        self._config.custom_fflag_folders = folders
+        self._config.settings.custom_fflag_folders = folders
         self._load_flags()
 
     def _move_selected_to_folder(self) -> None:
@@ -5012,7 +4687,7 @@ class CustomFFlagEditor(QWidget):
         for members in folders.values():
             members[:] = [member for member in members if member not in selected]
         folders[str(folder)] = sorted({*folders[str(folder)], *selected}, key=str.casefold)
-        self._config.custom_fflag_folders = folders
+        self._config.settings.custom_fflag_folders = folders
         self._load_flags()
 
     def _remove_selected_from_folders(self) -> None:
@@ -5024,7 +4699,7 @@ class CustomFFlagEditor(QWidget):
         folders = self._folders()
         for members in folders.values():
             members[:] = [member for member in members if member not in selected]
-        self._config.custom_fflag_folders = folders
+        self._config.settings.custom_fflag_folders = folders
         self._load_flags()
 
     def _clear_all_flags(self) -> None:
@@ -5082,7 +4757,7 @@ class FFlagSection(QWidget):
         manager: ModificationManager,
         *,
         roblox_monitor: RobloxExitMonitor | None = None,
-        config_manager: ConfigManager | None = None,
+        app_config: AppConfig | None = None,
         proxy_master: ProxyMaster | None = None,
         hotkey_controller: CustomFFlagHotkeyController | None = None,
         parent: QWidget | None = None,
@@ -5090,7 +4765,7 @@ class FFlagSection(QWidget):
         super().__init__(parent)
         self._manager = manager
         self._roblox_monitor = roblox_monitor
-        self._config_manager = config_manager
+        self._app_config = app_config
         self._proxy_master = proxy_master
         self._hotkey_controller = hotkey_controller
 
@@ -5123,7 +4798,7 @@ class FFlagSection(QWidget):
         warn.setWordWrap(True)
         warn.setTextFormat(Qt.TextFormat.PlainText)
         warn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        warn.setStyleSheet('color: #c90; padding: 0;')
+        style_text(warn, tone='warning')
         self._preset_warning = warn
         layout.addWidget(warn)
 
@@ -5284,7 +4959,7 @@ class FFlagSection(QWidget):
         layout.addLayout(btn_row)
 
         self._custom_fflag_editor = CustomFFlagEditor(
-            self._config_manager,
+            self._app_config,
             self._proxy_master,
             self,
             hotkey_controller=self._hotkey_controller,
@@ -5507,22 +5182,35 @@ class FFlagSection(QWidget):
 # ModificationsTab — the top-level tab widget
 
 
+class _ProfilePictureResults(QObject):
+    """Results that profile picture lookups send from worker threads to the tab.
+
+    It has no parent, so it outlives the tab: a worker can always emit on it,
+    even while the window closes. Qt queues each result to the tab, and drops
+    it once the tab is gone.
+    """
+
+    username_resolved = Signal(str, str)
+    """A user ID and its username, empty if the lookup failed."""
+
+    image_loaded = Signal(str, bytes)
+    """A cache key and its image, empty if the download failed."""
+
+    self_id_resolved = Signal(int, str)
+    """The lookup generation and the selected account's user ID."""
+
+    identity_changed = Signal()
+    """Account Manager selected another account."""
+
+
 class ModificationsTab(QWidget):
     """The entire Modifications tab, added to the dashboard's QTabWidget."""
-
-    # Emitted from the background username-lookup thread; queued
-    # automatically across the thread boundary since this is a QObject,
-    # so the connected slot always runs safely on the GUI thread.
-    _pfp_username_resolved = Signal(str, str)  # target_id, username
-    _pfp_image_loaded = Signal(str, bytes)  # cache key, raw image bytes (empty on failure)
-    _pfp_self_id_resolved = Signal(int, str)  # lookup generation, active user id
-    _pfp_identity_changed = Signal()
 
     def __init__(  # ruff: ignore[too-many-positional-arguments]
         self,
         mod_manager: ModificationManager,
         roblox_monitor: RobloxExitMonitor | None = None,
-        config_manager: ConfigManager | None = None,
+        app_config: AppConfig | None = None,
         proxy_master: ProxyMaster | None = None,
         hotkey_controller: CustomFFlagHotkeyController | None = None,
         parent: QWidget | None = None,
@@ -5532,17 +5220,18 @@ class ModificationsTab(QWidget):
         super().__init__(parent)
         self._manager = mod_manager
         self._roblox_monitor = roblox_monitor
-        self._config_manager = config_manager
+        self._app_config = app_config
         self._proxy_master = proxy_master
         self._hotkey_controller = hotkey_controller
         self._row_widgets: dict[str, ModRowWidget] = {}  # target_path -> widget
         self._custom_rows: list[ModRowWidget] = []
         self._pfp_username_cache: dict[str, str] = {}
         self._pfp_username_inflight: set[str] = set()
-        self._pfp_username_resolved.connect(self._on_pfp_username_resolved)
-        self._pfp_image_loaded.connect(self._on_pfp_image_loaded)
-        self._pfp_self_id_resolved.connect(self._on_pfp_self_id_resolved)
-        self._pfp_identity_changed.connect(self.invalidate_profile_picture_preview)
+        self._pfp_results = results = _ProfilePictureResults()
+        results.username_resolved.connect(self._on_pfp_username_resolved)
+        results.image_loaded.connect(self._on_pfp_image_loaded)
+        results.self_id_resolved.connect(self._on_pfp_self_id_resolved)
+        results.identity_changed.connect(self.invalidate_profile_picture_preview)
         self._pfp_pixmaps: dict[str, QPixmap] = {}
         self._pfp_image_inflight: set[str] = set()
         self._pfp_failed_until: dict[str, float] = {}
@@ -5558,12 +5247,10 @@ class ModificationsTab(QWidget):
         self.destroyed.connect(lambda: executor.shutdown(wait=False, cancel_futures=True))
         spoofer = getattr(proxy_master, 'profile_picture_spoofer', None)
         if spoofer is not None:
-
+            # The listener holds only the results, never the tab, so a worker
+            # thread can't keep the tab alive or reach it while it's deleted
             def on_identity_change() -> None:
-                try:
-                    self._pfp_identity_changed.emit()
-                except RuntimeError:
-                    pass
+                results.identity_changed.emit()
 
             spoofer.add_identity_listener(on_identity_change)
             self.destroyed.connect(lambda: spoofer.remove_identity_listener(on_identity_change))
@@ -5608,7 +5295,7 @@ class ModificationsTab(QWidget):
         self._mod_container = container
         self._container_layout = QVBoxLayout(container)
         self._container_layout.setSpacing(PANEL_PADDING)
-        self._container_layout.setContentsMargins(*PANEL_MARGINS)
+        PageMargins(self._container_layout, panel_page_margins)
         scroll.setWidget(container)
         outer.addWidget(scroll)
         self._update_container_bg()
@@ -5624,12 +5311,11 @@ class ModificationsTab(QWidget):
             tr('modifications.section.fast_flags'),
             expanded=False,
             header_widgets=[self._fflag_toggle],
-            show_separator=False,
         )
         self._fflag_widget = FFlagSection(
             self._manager,
             roblox_monitor=self._roblox_monitor,
-            config_manager=self._config_manager,
+            app_config=self._app_config,
             proxy_master=self._proxy_master,
             hotkey_controller=self._hotkey_controller,
         )
@@ -5702,7 +5388,7 @@ class ModificationsTab(QWidget):
             )
             sober_mesh_warning.setWordWrap(True)
             sober_mesh_warning.setContentsMargins(8, 4, 8, 8)
-            sober_mesh_warning.setStyleSheet('color: #ffcc66;')
+            style_text(sober_mesh_warning, tone='warning')
             self._mesh_section.add_widget(sober_mesh_warning)
         for name, path in AVATAR_MESHES:
             row = ModRowWidget(
@@ -5829,12 +5515,10 @@ class ModificationsTab(QWidget):
         self._footer_widget = footer_widget
         footer_layout = footer_widget.content_layout
         self._status_label = QLabel()
-        self._status_label.setStyleSheet('color: #888;')
+        style_text(self._status_label, tone='muted')
         footer_layout.addWidget(self._status_label)
         footer_layout.addStretch()
-        clear_cache_btn = QPushButton(tr('ui.gui.modifications_tab.clear_cache'))
-        clear_cache_btn.clicked.connect(self._clear_roblox_cache)
-        footer_layout.addWidget(clear_cache_btn)
+        footer_layout.addWidget(ClearCacheButton())
         outer.addWidget(footer_widget)
 
     @override
@@ -5846,12 +5530,6 @@ class ModificationsTab(QWidget):
     def _update_container_bg(self) -> None:
         """Keep the tab background aligned with the active theme."""
         ThemeManager.apply_panel_background(self._mod_container)
-
-    def _clear_roblox_cache(self) -> None:
-        from fleasion.gui.delete_cache import DeleteCacheWindow
-
-        window = DeleteCacheWindow()
-        window.show()
 
     # Status bar
 
@@ -5902,7 +5580,7 @@ class ModificationsTab(QWidget):
 
         hint = QLabel(tr('ui.gui.modifications_tab.pfp_hint'))
         hint.setWordWrap(True)
-        hint.setStyleSheet('color: #888;')
+        style_text(hint, tone='muted')
         layout.addWidget(hint)
 
         table = QTableWidget()
@@ -5961,8 +5639,10 @@ class ModificationsTab(QWidget):
         return wrapper
 
     def _load_pfp_rows(self) -> None:
-        entries = (
-            self._config_manager.profile_picture_entries if self._config_manager is not None else []
+        entries: list[JsonObject] = (
+            [entry.model_dump() for entry in self._app_config.settings.profile_picture_entries]
+            if self._app_config is not None
+            else []
         )
         self._pfp_loading = True
         try:
@@ -6037,8 +5717,6 @@ class ModificationsTab(QWidget):
         self._pfp_executor.submit(self._resolve_pfp_username_worker, target)
 
     def _resolve_pfp_username_worker(self, target: str) -> None:
-        import requests
-
         username = ''
         try:
             resp = requests.get(f'https://users.roblox.com/v1/users/{target}', timeout=8)
@@ -6047,11 +5725,7 @@ class ModificationsTab(QWidget):
                 username = str(data.get('name') or '')
         except requests.RequestException, ValueError, AttributeError:
             username = ''
-        try:
-            self._pfp_username_resolved.emit(target, username)
-        except RuntimeError:
-            # The tab was destroyed while the lookup was in flight.
-            return
+        self._pfp_results.username_resolved.emit(target, username)
 
     def _on_pfp_username_resolved(self, target: str, username: str) -> None:
         self._pfp_username_inflight.discard(target)
@@ -6070,11 +5744,6 @@ class ModificationsTab(QWidget):
 
     def _pfp_image_source(self, raw: str) -> tuple[str, str, str] | None:
         """Return (cache key, kind, source) for a replacement image cell."""
-        from fleasion.proxy.addons.profile_picture_spoofer import (
-            clean_local_path,
-            is_remote_image_url,
-        )
-
         text = raw.strip()
         if not text:
             return None
@@ -6166,21 +5835,13 @@ class ModificationsTab(QWidget):
         self._schedule_pfp_preview_retry()
 
     def _fetch_pfp_image_worker(self, key: str, kind: str, source: str) -> None:
-        import requests
-
         try:
             data = self._load_pfp_image_bytes(kind, source)
         except requests.RequestException, OSError, ValueError, AttributeError, IndexError:
             data = b''
-        try:
-            self._pfp_image_loaded.emit(key, data)
-        except RuntimeError:
-            # The tab was destroyed while the download was in flight.
-            return
+        self._pfp_results.image_loaded.emit(key, data)
 
     def _load_pfp_image_bytes(self, kind: str, source: str) -> bytes:
-        import requests
-
         limit = self._PFP_MAX_IMAGE_BYTES
         if kind == 'local':
             # Bound the actual read even if the file grows after stat()
@@ -6213,8 +5874,6 @@ class ModificationsTab(QWidget):
 
     def _fetch_pfp_avatar_url(self, user_id: str) -> str:
         """Bypass Fleasion's own interception when displaying Roblox's original avatar."""
-        from fleasion.proxy.original_thumbnail import fetch_original_avatar_url
-
         proxy_master = self._proxy_master
         if proxy_master is None:
             return ''
@@ -6262,10 +5921,7 @@ class ModificationsTab(QWidget):
             user_id = str(getter() or '') if callable(getter) else ''
         except AttributeError, OSError, ValueError, TypeError:
             user_id = ''
-        try:
-            self._pfp_self_id_resolved.emit(generation, user_id)
-        except RuntimeError:
-            return
+        self._pfp_results.self_id_resolved.emit(generation, user_id)
 
     def _on_pfp_self_id_resolved(self, generation: int, user_id: str) -> None:
         if generation != self._pfp_self_id_lookup_generation:
@@ -6473,8 +6129,10 @@ class ModificationsTab(QWidget):
         if self._pfp_loading:
             return
         entries = self._pfp_rows_to_entries()
-        if self._config_manager is not None:
-            self._config_manager.profile_picture_entries = cast('list[JsonObject]', entries)
+        if self._app_config is not None:
+            self._app_config.settings.profile_picture_entries = [
+                ProfilePicture.model_validate(entry) for entry in entries
+            ]
         self._push_pfp_entries(entries)
 
     def _push_pfp_entries(self, entries: Sequence[Mapping[str, object]]) -> None:

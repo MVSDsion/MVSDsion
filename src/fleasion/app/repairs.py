@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import sys
 from typing import TYPE_CHECKING
 
@@ -13,11 +12,20 @@ from fleasion.app.compatibility import (
 )
 from fleasion.app.dialogs.common import window_handle
 from fleasion.app.elevation import WINDOWS_WAIT_TIMEOUT, is_admin, relaunch_as_admin
-from fleasion.config import ConfigManager
+from fleasion.config.settings_file import SettingsFile
 from fleasion.localization import tr
+from fleasion.proxy.roblox_hosts import INTERCEPT_HOSTS
 from fleasion.utils import (
     CONFIG_DIR,
     log_buffer,
+)
+from fleasion.utils.paths import CONFIG_FILE
+lazy from fleasion.proxy.system import hosts_file
+lazy from fleasion.utils.integration import autostart
+lazy from fleasion.utils.linux import proxy_helper as linux_proxy_helper
+lazy from fleasion.utils.windows import (
+    firewall as windows_firewall,
+    permissions as windows_permissions,
 )
 
 if TYPE_CHECKING:
@@ -28,6 +36,7 @@ if TYPE_CHECKING:
     from fleasion.app.error_details import (
         ErrorDetails,
     )
+    from fleasion.config.types import ProxyMode
 
 
 WINDOWS_HOSTS_CLEANUP_TIMEOUT_SECONDS = 15 * 60
@@ -50,14 +59,10 @@ def cleanup_hosts_once() -> int:
         )
         return HOSTS_CLEANUP_NOT_ADMIN_EXIT
 
-    proxy_master = importlib.import_module('fleasion.proxy.master')
-
     error_details: ErrorDetails = {}
 
     def _perform_cleanup() -> int:
-        if not proxy_master.cleanup_hosts_entries(
-            set(proxy_master.INTERCEPT_HOSTS), error_details=error_details
-        ):
+        if not hosts_file.cleanup_hosts_entries(set(INTERCEPT_HOSTS), error_details=error_details):
             detail = error_details.get('error') or tr('app.hosts.unknown_write_failure')
             log_buffer.log(
                 'Hosts', f'Elevated hosts cleanup child could not update the hosts file: {detail}'
@@ -82,7 +87,6 @@ def run_privileged_hosts_cleanup(parent: QWidget | None = None) -> bool:
         return cleanup_hosts_once() == 0
 
     if sys.platform.startswith('linux'):
-        linux_proxy_helper = importlib.import_module('fleasion.utils.linux_proxy_helper')
         return linux_proxy_helper.cleanup_hosts_with_pkexec()
 
     completion: RelaunchCompletion = {}
@@ -119,18 +123,25 @@ def run_privileged_hosts_cleanup(parent: QWidget | None = None) -> bool:
     return False
 
 
-def repair_autostart_once(requesting_user_sid: str | None = None, *, enabled: bool = True) -> int:
-    """Repair or remove Windows autostart from a one-shot elevated process."""
+def repair_autostart_once(
+    requesting_user_sid: str | None = None,
+    *,
+    enabled: bool = True,
+    proxy_mode: ProxyMode | None = None,
+) -> int:
+    """Repair or remove Windows autostart from a one-shot elevated process.
+
+    ``proxy_mode`` is the mode the requesting process uses, which may not be
+    saved yet; without it the saved mode is read.
+    """
     if sys.platform != 'win32' or not is_admin():
         log_buffer.log(
             'Autostart', 'Elevated autostart repair rejected: administrator access is required'
         )
         return 1
 
-    autostart = importlib.import_module('fleasion.utils.autostart')
     windows_user_id = None
     if enabled:
-        windows_permissions = importlib.import_module('fleasion.utils.windows_permissions')
         if not requesting_user_sid:
             log_buffer.log('Autostart', 'Elevated autostart repair has no requesting user identity')
             return 1
@@ -141,10 +152,11 @@ def repair_autostart_once(requesting_user_sid: str | None = None, *, enabled: bo
             log_buffer.log('Autostart', f'Invalid requesting Windows identity: {exc}')
             return 1
 
-    try:
-        proxy_mode = ConfigManager().proxy_mode
-    except OSError, RuntimeError, TypeError, ValueError:
-        proxy_mode = None
+    if proxy_mode is None:
+        try:
+            proxy_mode = SettingsFile.read_preferences(CONFIG_FILE).proxy_mode
+        except OSError, RuntimeError, TypeError, ValueError:
+            proxy_mode = None
     if autostart.sync_autostart(
         enabled=enabled,
         config_dir=CONFIG_DIR,
@@ -170,13 +182,6 @@ def repair_autostart_once(requesting_user_sid: str | None = None, *, enabled: bo
 
 def repair_roblox_permissions_once(requesting_user_sid: str | None = None) -> int:
     """Apply a pending targeted Roblox ACL repair from a one-shot UAC child."""
-    from fleasion.utils.windows_permissions import (  # ruff: ignore[import-outside-top-level]
-        clear_pending_repair,
-        grant_current_user_modify_access,
-        read_pending_repair,
-        write_repair_result,
-    )
-
     if sys.platform != 'win32' or not is_admin():
         log_buffer.log(
             'RobloxPermissions',
@@ -191,7 +196,7 @@ def repair_roblox_permissions_once(requesting_user_sid: str | None = None) -> in
         )
         return 1
 
-    paths = read_pending_repair(CONFIG_DIR)
+    paths = windows_permissions.read_pending_repair(CONFIG_DIR)
     if not paths:
         result: ErrorDetails = {
             'ok': False,
@@ -202,7 +207,7 @@ def repair_roblox_permissions_once(requesting_user_sid: str | None = None) -> in
     else:
         try:
             result = call_compatibility_boundary(
-                lambda: grant_current_user_modify_access(
+                lambda: windows_permissions.grant_current_user_modify_access(
                     paths,
                     user_sid=requesting_user_sid,
                 )
@@ -217,9 +222,9 @@ def repair_roblox_permissions_once(requesting_user_sid: str | None = None) -> in
             }
 
     try:
-        write_repair_result(result, CONFIG_DIR)
+        windows_permissions.write_repair_result(result, CONFIG_DIR)
     finally:
-        clear_pending_repair(CONFIG_DIR)
+        windows_permissions.clear_pending_repair(CONFIG_DIR)
 
     if result.get('ok'):
         log_buffer.log('RobloxPermissions', 'Elevated Roblox ACL repair completed')
@@ -230,13 +235,6 @@ def repair_roblox_permissions_once(requesting_user_sid: str | None = None) -> in
 
 def repair_windows_firewall_once() -> int:
     """Apply a pending Fleasion firewall repair from a one-shot UAC child."""
-    from fleasion.utils.windows_firewall import (  # ruff: ignore[import-outside-top-level]
-        clear_pending_repair,
-        install_fleasion_firewall_rules,
-        read_pending_repair,
-        write_repair_result,
-    )
-
     if sys.platform != 'win32' or not is_admin():
         result: ErrorDetails = {
             'ok': False,
@@ -244,7 +242,7 @@ def repair_windows_firewall_once() -> int:
             'failed': [],
             'error': 'Administrator permission is required to update Windows Firewall',
         }
-    elif not read_pending_repair(CONFIG_DIR):
+    elif not windows_firewall.read_pending_repair(CONFIG_DIR):
         result = {
             'ok': False,
             'rules': [],
@@ -253,7 +251,7 @@ def repair_windows_firewall_once() -> int:
         }
     else:
         try:
-            result = call_compatibility_boundary(install_fleasion_firewall_rules)
+            result = call_compatibility_boundary(windows_firewall.install_fleasion_firewall_rules)
         except CompatibilityBoundaryError as wrapped:
             exc = wrapped.cause
             result = {
@@ -264,9 +262,9 @@ def repair_windows_firewall_once() -> int:
             }
 
     try:
-        write_repair_result(result, CONFIG_DIR)
+        windows_firewall.write_repair_result(result, CONFIG_DIR)
     finally:
-        clear_pending_repair(CONFIG_DIR)
+        windows_firewall.clear_pending_repair(CONFIG_DIR)
     log_buffer.log(
         'WindowsFirewall',
         'Elevated Fleasion firewall repair completed'

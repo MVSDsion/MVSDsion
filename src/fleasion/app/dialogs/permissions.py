@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import sys
 import time
 import webbrowser
@@ -10,7 +9,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QMessageBox,
     QWidget,
@@ -30,9 +28,12 @@ from fleasion.localization import tr
 from fleasion.utils import (
     app_discord,
     CONFIG_DIR,
-    get_icon_path,
     log_buffer,
     run_in_thread,
+)
+lazy from fleasion.utils.windows import (
+    firewall as windows_firewall,
+    permissions as windows_permissions,
 )
 
 if TYPE_CHECKING:
@@ -77,8 +78,6 @@ def show_roblox_permission_failure(
             value1=listed_paths,
         )
     )
-    if icon_path := get_icon_path():
-        msg.setWindowIcon(QIcon(str(icon_path)))
 
     grant_button = msg.addButton(
         tr('app.grant_access_for_this_windows_user'), QMessageBox.ButtonRole.AcceptRole
@@ -90,14 +89,9 @@ def show_roblox_permission_failure(
     if msg.clickedButton() != grant_button:
         return
 
-    windows_permissions = importlib.import_module('fleasion.utils.windows_permissions')
-    clear_pending_repair = windows_permissions.clear_pending_repair
-    clear_repair_result = windows_permissions.clear_repair_result
-    write_pending_repair = windows_permissions.write_pending_repair
-
     try:
-        clear_repair_result(CONFIG_DIR)
-        if not write_pending_repair(paths, CONFIG_DIR):
+        windows_permissions.clear_repair_result(CONFIG_DIR)
+        if not windows_permissions.write_pending_repair(paths, CONFIG_DIR):
             msg_0 = 'No valid Roblox installation folders were selected'
             raise OSError(msg_0)
         relaunched = relaunch_as_admin(
@@ -105,7 +99,7 @@ def show_roblox_permission_failure(
             parent_hwnd=window_handle(parent),
         )
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        clear_pending_repair(CONFIG_DIR)
+        windows_permissions.clear_pending_repair(CONFIG_DIR)
         log_buffer.log('RobloxPermissions', f'Could not start elevated ACL repair: {exc}')
         return
 
@@ -135,7 +129,7 @@ def show_roblox_permission_failure(
                 ),
             )
     else:
-        clear_pending_repair(CONFIG_DIR)
+        windows_permissions.clear_pending_repair(CONFIG_DIR)
 
 
 def poll_roblox_permission_repair(
@@ -145,13 +139,7 @@ def poll_roblox_permission_repair(
     on_repaired: VoidCallback | None = None,
 ) -> None:
     """Consume a one-shot elevated ACL result and retry the normal write path."""
-    from fleasion.utils.windows_permissions import (  # ruff: ignore[import-outside-top-level]
-        clear_pending_repair,
-        clear_repair_result,
-        read_repair_result,
-    )
-
-    result = read_repair_result(CONFIG_DIR)
+    result = windows_permissions.read_repair_result(CONFIG_DIR)
     if result is None:
         if time.monotonic() < deadline:
             QTimer.singleShot(
@@ -163,8 +151,8 @@ def poll_roblox_permission_repair(
                 ),
             )
             return
-        clear_pending_repair(CONFIG_DIR)
-        clear_repair_result(CONFIG_DIR)
+        windows_permissions.clear_pending_repair(CONFIG_DIR)
+        windows_permissions.clear_repair_result(CONFIG_DIR)
         log_buffer.log(
             'RobloxPermissions',
             'Timed out waiting for the elevated Roblox permission repair',
@@ -176,8 +164,8 @@ def poll_roblox_permission_repair(
         )
         return
 
-    clear_repair_result(CONFIG_DIR)
-    clear_pending_repair(CONFIG_DIR)
+    windows_permissions.clear_repair_result(CONFIG_DIR)
+    windows_permissions.clear_pending_repair(CONFIG_DIR)
     if result.get('ok'):
         granted = result.get('granted')
         granted_count = len(granted) if _is_object_list(granted) else 0
@@ -207,19 +195,13 @@ def poll_roblox_permission_repair(
 
 def poll_windows_firewall_repair(deadline: float) -> None:
     """Consume a one-shot elevated firewall result and explain the outcome."""
-    from fleasion.utils.windows_firewall import (  # ruff: ignore[import-outside-top-level]
-        clear_pending_repair,
-        clear_repair_result,
-        read_repair_result,
-    )
-
-    result = read_repair_result(CONFIG_DIR)
+    result = windows_firewall.read_repair_result(CONFIG_DIR)
     if result is None:
         if time.monotonic() < deadline:
             QTimer.singleShot(500, lambda: poll_windows_firewall_repair(deadline))
             return
-        clear_pending_repair(CONFIG_DIR)
-        clear_repair_result(CONFIG_DIR)
+        windows_firewall.clear_pending_repair(CONFIG_DIR)
+        windows_firewall.clear_repair_result(CONFIG_DIR)
         log_buffer.log('WindowsFirewall', 'Timed out waiting for the elevated firewall repair')
         QMessageBox.warning(
             visible_parent_widget(),
@@ -228,8 +210,8 @@ def poll_windows_firewall_repair(deadline: float) -> None:
         )
         return
 
-    clear_repair_result(CONFIG_DIR)
-    clear_pending_repair(CONFIG_DIR)
+    windows_firewall.clear_repair_result(CONFIG_DIR)
+    windows_firewall.clear_pending_repair(CONFIG_DIR)
     if result.get('ok'):
         rules = result.get('rules')
         rule_count = len(rules) if _is_object_list(rules) else 0
@@ -257,8 +239,6 @@ def show_windows_upstream_firewall_dialog(details: ErrorDetails) -> None:
     """Explain a blocked upstream connection and offer a targeted UAC repair."""
     if sys.platform != 'win32':
         return
-
-    windows_firewall = importlib.import_module('fleasion.utils.windows_firewall')
 
     host = str(details.get('host') or tr('app.firewall.default_content_server'))
     parent = visible_parent_widget()
@@ -305,19 +285,15 @@ def show_windows_upstream_firewall_dialog(details: ErrorDetails) -> None:
         return
 
     if msg.clickedButton() == repair_button:
-        clear_pending_repair = windows_firewall.clear_pending_repair
-        clear_repair_result = windows_firewall.clear_repair_result
-        write_pending_repair = windows_firewall.write_pending_repair
-
         try:
-            clear_repair_result(CONFIG_DIR)
-            write_pending_repair(CONFIG_DIR)
+            windows_firewall.clear_repair_result(CONFIG_DIR)
+            windows_firewall.write_pending_repair(CONFIG_DIR)
             relaunched = relaunch_as_admin(
                 extra_args='--repair-firewall',
                 parent_hwnd=window_handle(parent),
             )
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            clear_pending_repair(CONFIG_DIR)
+            windows_firewall.clear_pending_repair(CONFIG_DIR)
             log_buffer.log('WindowsFirewall', f'Could not start elevated firewall repair: {exc}')
             relaunched = False
 
@@ -326,7 +302,7 @@ def show_windows_upstream_firewall_dialog(details: ErrorDetails) -> None:
             deadline = time.monotonic() + WINDOWS_FIREWALL_REPAIR_RESULT_TIMEOUT_SECONDS
             QTimer.singleShot(500, lambda: poll_windows_firewall_repair(deadline))
         else:
-            clear_pending_repair(CONFIG_DIR)
+            windows_firewall.clear_pending_repair(CONFIG_DIR)
             QMessageBox.warning(
                 parent,
                 tr('app.fleasion_firewall_repair_not_started'),

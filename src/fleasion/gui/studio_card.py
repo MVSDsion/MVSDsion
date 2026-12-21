@@ -58,7 +58,9 @@ class StudioCard(CardFrame):
         layout.setSpacing(4)
         self.stage = _ClickArea(self.open)
         self.stage.setFixedSize(width - 16, image_height)
-        self.stage.setStyleSheet('QStackedWidget { background-color: #000000; }')
+        from .preview_frame import preview_tint
+
+        self.stage.setStyleSheet(f'QStackedWidget {{ background-color: {preview_tint(self.palette()).name()}; }}')
         self.placeholder = QLabel('Loading preview...')
         self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.placeholder.setStyleSheet('color: palette(placeholder-text); border: none;')
@@ -151,11 +153,10 @@ class StudioCard(CardFrame):
 
     def _choose(self) -> None:
         manager = self.service.studios
-        item = choose_default(
-            self, self.service, 'the custom color', manager.defaults(self.category), manager.chosen_default(self.category)
+        choose_default(
+            self, self.service, 'the custom color', manager.defaults(self.category),
+            manager.chosen_default(self.category), on_pick_live=self._pick_default,
         )
-        if item is not None:
-            self._pick_default(item)
 
     def _pick_default(self, item: DefaultSkin) -> None:
         from .skin_enable import handle_conflicts
@@ -218,7 +219,9 @@ class StudioCard(CardFrame):
             manager.load(self.category)  # e.g. another default skin was picked
             return
         color = manager.color(self.category)
-        top, bottom, picture = manager.background(self.category)
+        from .preview_frame import studio_background
+
+        top, bottom, picture = studio_background(manager, self.category, self.palette())
         key = (manager.texture_key(self.category), color, manager.tolerance(self.category), picture is not None)
         if key == self._shown:
             return
@@ -226,10 +229,11 @@ class StudioCard(CardFrame):
         model = manager.model_text(self.category)
         if texture is None or model is None or self.info.studio is None:
             return
-        from .textured_viewer import TexturedObjViewer
+        # No 3D rendering: an OpenGL context can abort the app on some drivers
+        from .flat_preview import FlatTexturePreview
 
         if self._viewer is None:
-            viewer = TexturedObjViewer(interactive=False)
+            viewer = FlatTexturePreview(interactive=False)
             viewer.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             viewer.load_obj_data(model)
             viewer.set_angle(*self.info.studio.angle)

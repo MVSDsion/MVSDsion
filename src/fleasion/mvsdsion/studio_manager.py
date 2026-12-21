@@ -242,13 +242,8 @@ class StudioManager:
                     secure_files.write(background, png, '.png')
                 except StudioError as exc:
                     logger.warning('Background for %s failed: %s', category, exc)
-            # The inventory picture of the chosen skin is recolored too (best effort)
-            picture = self._picture_id(category)
-            if picture and secure_files.read(f'picture:{picture}', '.png') is None:
-                try:
-                    secure_files.write(f'picture:{picture}', fetch_texture_png(picture), '.png')
-                except StudioError as exc:
-                    logger.info('Picture for %s failed: %s', category, exc)
+            # Cache the inventory picture so it can be recolored too (prefers its link)
+            self._picture_png(category)
             color = self.color(category)
             if reapply and color is not None:
                 self.apply(category, color, self.tolerance(category))
@@ -326,13 +321,13 @@ class StudioManager:
             'target': target,
             'file': path.name,
         }
-        picture = self._picture_id(category)
-        picture_png = secure_files.read(f'picture:{picture}', '.png') if picture else None
-        if picture and picture_png:
+        picture_id, _link = self._picture_source(category)
+        picture_png = self._picture_png(category)  # fetched now if not cached yet
+        if picture_id and picture_png is not None:
             picture_path = self._write_plain(
-                to_png(recolor(load_texture(picture_png), color, tolerance=tolerance)), picture
+                to_png(recolor(load_texture(picture_png), color, tolerance=tolerance)), picture_id
             )
-            state.update({'picture_target': picture, 'picture_file': picture_path.name})
+            state.update({'picture_target': picture_id, 'picture_file': picture_path.name})
         self._store.set_studio_state(category, state)
         self._on_changed()
 
@@ -344,12 +339,42 @@ class StudioManager:
             path.write_bytes(png)
         return path
 
-    def _picture_id(self, category: str) -> str:
-        """Roblox ID of the chosen skin's inventory picture ('...Picture' part), if any."""
+    def _picture_source(self, category: str) -> tuple[str, str]:
+        """``(replaced Roblox ID, image link)`` of the chosen skin's inventory picture.
+
+        The ID is what the game requests; the link (preferred, like the texture)
+        is where the original picture is fetched, so private pictures still work.
+        """
         default = self.chosen_default(category)
         if default is None:
-            return ''
-        return next((value for part, value in default.id_dict.items() if 'picture' in part.lower() and value.isdigit()), '')
+            return '', ''
+        part = next((p for p in default.id_dict if 'picture' in p.lower()), '')
+        replace_id = default.id_dict.get(part, '')
+        if not replace_id.isdigit():
+            return '', ''
+        return replace_id, default.link_dict.get(part, '')
+
+    def _picture_png(self, category: str) -> bytes | None:
+        """The original inventory picture, cached; fetched from its link or ID."""
+        replace_id, link = self._picture_source(category)
+        if not replace_id:
+            return None
+        name = f'picture:{replace_id}'
+        cached = secure_files.read(name, '.png')
+        if cached is not None:
+            return cached
+        # Try the link first, then the Roblox ID (one may be private or offline)
+        sources = [lambda: fetch_link_png(link)] if link else []
+        sources.append(lambda: fetch_texture_png(replace_id))
+        for fetch in sources:
+            try:
+                png = fetch()
+            except (StudioError, OSError) as exc:
+                logger.info('Picture for %s failed: %s', category, exc)
+                continue
+            secure_files.write(name, png, '.png')
+            return png
+        return None
 
     def remove(self, category: str, *, notify: bool = True) -> None:
         state = dict(self.state(category))

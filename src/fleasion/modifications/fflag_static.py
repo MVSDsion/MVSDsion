@@ -8,7 +8,6 @@ Unknown prefixes are never manufactured from raw binary strings.
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 import math
 import os
@@ -35,13 +34,14 @@ from fleasion.modifications.fflag_pe import (
     inspect_pe,
 )
 from fleasion.modifications.fflag_x86_initializers import extract_x86_compiled_initializers
-from fleasion.utils.json_types import as_object_dict, as_object_list
+from fleasion.utils.formats.json_types import as_object_dict, as_object_list
+from fleasion.utils.linux.client_keys import LinuxClientKey, LinuxClientRuntime
 from fleasion.utils.paths import CONFIG_DIR, LOCAL_APPDATA
+lazy from fleasion.utils.linux import desktop as platform_linux
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
 
-    from fleasion.utils.linux_clients import LinuxClientInstallation
 
 _KIND = Literal[
     'bool',
@@ -1135,16 +1135,10 @@ def _android_member(path: Path) -> str | None:
 
 
 def _detect_linux_binary() -> ClientBinary | None:
-    callback = cast(
-        'Callable[[], LinuxClientInstallation | None]',
-        importlib.import_module(
-            'fleasion.utils.platform_linux'
-        ).get_selected_linux_client_installation,
-    )
-    installation = callback()
+    installation = platform_linux.get_selected_linux_client_installation()
     if installation is None:
         return None
-    if installation.client.runtime == 'rosemary':
+    if installation.client.runtime is LinuxClientRuntime.ROSEMARY:
         bundle = installation.app_bundle
         if bundle is None:
             return None
@@ -1155,7 +1149,11 @@ def _detect_linux_binary() -> ClientBinary | None:
             else None
         )
     root = installation.paths.data_root
-    if installation.key in {'mocktail', 'nightcap', 'cordial'}:
+    if installation.key in {
+        LinuxClientKey.MOCKTAIL,
+        LinuxClientKey.NIGHTCAP,
+        LinuxClientKey.CORDIAL,
+    }:
         # Community clients store versioned native payloads outside Android's
         # APK package directory; only read their installed libroblox.so
         payload_roots = (
@@ -1165,7 +1163,7 @@ def _detect_linux_binary() -> ClientBinary | None:
         )
         # Cordial owns versioned builds under $XDG_DATA_HOME/cordial/builds
         # whereas Mocktail and Nightcap use payloads/<build-id>/libroblox.so
-        if installation.key == 'cordial':
+        if installation.key is LinuxClientKey.CORDIAL:
             payload_roots = (*payload_roots, root / 'builds')
         native_libs = sorted(
             (

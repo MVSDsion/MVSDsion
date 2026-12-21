@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPointF, QRectF, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import (
     QColor,
-    QCursor,
     QIcon,
     QLinearGradient,
     QPainter,
@@ -25,6 +24,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QComboBox, QPushButton, QTabBar, QToolButton, QWidget
 from shiboken6 import isValid
+
+from .glass_light import Light, existing_light, is_glass_surface, light_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -132,42 +133,43 @@ class _GlassButtons(QObject):
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
         kind = event.type()
-        if kind not in _GLASS_EVENTS or not _glass_target(watched):
+        if kind not in _GLASS_EVENTS:
             return False
-        button = watched
         if kind == QEvent.Type.Paint:
-            if isinstance(button, QComboBox):
-                _paint_combo(button)
+            if not _glass_target(watched):
+                return False
+            if isinstance(watched, QComboBox):
+                _paint_combo(watched)
             else:
-                _paint_glass(button)  # pyright: ignore[reportArgumentType]
+                _paint_glass(watched)  # pyright: ignore[reportArgumentType]
             return True
-        state = _state(button)
         if kind == QEvent.Type.Enter:
-            button.setMouseTracking(True)
-            state.light.to(1.0)
-            x = min(1.0, max(0.0, button.mapFromGlobal(QCursor.pos()).x() / max(1, button.width())))
-            state.sheen.to(x, start=x)
-        elif kind == QEvent.Type.Leave:
-            state.light.to(0.0)
-            state.sheen.to(0.5)
-        elif kind == QEvent.Type.MouseMove:
-            pos = event.position()  # pyright: ignore[reportAttributeAccessIssue]
-            state.sheen.to(min(1.0, max(0.0, pos.x() / max(1, button.width()))))
+            if _glass_target(watched) or is_glass_surface(watched):
+                light = light_of(watched)
+                if light is not None:
+                    light.wake(jump=True)
         elif kind == QEvent.Type.MouseButtonPress:
-            state.press.set_curve(QEasingCurve.Type.OutQuad, 150)
-            state.press.to(1.0)
+            glass = _glass_owner(watched)
+            light = light_of(glass) if glass is not None else None
+            if light is not None:
+                light.click()
+                self._pressed = light
         elif kind == QEvent.Type.MouseButtonRelease:
-            # Spring back with a small overshoot
-            state.press.set_curve(QEasingCurve.Type.OutBack, 520)
-            state.press.to(0.0)
+            pressed: Light | None = getattr(self, '_pressed', None)
+            if pressed is not None:
+                pressed.release()
+                self._pressed = None
         return False
 
 
-class _ButtonState:
-    def __init__(self, button: QPushButton) -> None:
-        self.light = Tween(button, lambda _v: button.update(), 420)
-        self.sheen = Tween(button, lambda _v: button.update(), 520, value=0.5)
-        self.press = Tween(button, lambda _v: button.update(), 150)
+def _glass_owner(widget: QObject) -> QObject | None:
+    """The glass surface a click lands on: the widget itself or its nearest glass parent."""
+    current: QObject | None = widget
+    while current is not None:
+        if _glass_target(current) or is_glass_surface(current):
+            return current
+        current = current.parent()
+    return None
 
 
 def _glass_target(widget: QObject) -> bool:
@@ -214,9 +216,9 @@ def _style_popup(combo: QComboBox) -> None:
 
 def _paint_combo(combo: QComboBox) -> None:
     _style_popup(combo)
-    state: _ButtonState | None = getattr(combo, '_glass_state', None)
-    light = state.light.value if state else 0.0
-    sheen = state.sheen.value if state else 0.5
+    state = existing_light(combo)
+    light = state.hover if state else 0.0
+    sheen = (state.x, state.y) if state else (0.5, 0.0)
     palette = combo.palette()
     painter = QPainter(combo)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -227,7 +229,9 @@ def _paint_combo(combo: QComboBox) -> None:
     path = QPainterPath()
     path.addRoundedRect(rect, radius, radius)
     rim = palette.color(QPalette.ColorRole.Highlight) if combo.hasFocus() else None
-    paint_glass(painter, path, rect, palette, light=light, sheen=(sheen, 0.0), rim=rim)
+    paint_glass(painter, path, rect, palette, light=light, sheen=sheen, rim=rim)
+    if state is not None:
+        state.paint_pulses(painter, path, rect)
     painter.setPen(palette.color(QPalette.ColorRole.ButtonText))
     painter.setFont(combo.font())
     text_rect = rect.adjusted(12, 0, -28, 0).toRect()
@@ -240,14 +244,6 @@ def _paint_combo(combo: QComboBox) -> None:
     painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
     painter.drawText(rect.adjusted(0, 0, -12, 0).toRect(), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, '▾')
     painter.end()
-
-
-def _state(button: QPushButton) -> _ButtonState:
-    state = getattr(button, '_glass_state', None)
-    if state is None:
-        state = _ButtonState(button)
-        button._glass_state = state  # type: ignore[attr-defined]  # noqa: SLF001
-    return state
 
 
 def paint_glass(
@@ -273,11 +269,14 @@ def paint_glass(
     wash.setColorAt(1.0, QColor(255, 255, 255, min(255, round((10 if dark else 55) * body))))
     painter.fillPath(path, wash)
     if light > 0.01:
+        painter.fillPath(path, QColor(255, 255, 255, round((8 if dark else 18) * light)))
         spot = QRadialGradient(
             QPointF(rect.left() + rect.width() * sheen[0], rect.top() + rect.height() * sheen[1]),
-            max(rect.width(), rect.height()) * 0.6,
+            max(rect.width(), rect.height()) * 0.75,
         )
-        spot.setColorAt(0.0, QColor(255, 255, 255, round((44 if dark else 90) * light)))
+        # A clear, moving light that tracks the cursor (press pushes light past 1 for a pulse)
+        spot.setColorAt(0.0, QColor(255, 255, 255, min(255, round((95 if dark else 150) * light))))
+        spot.setColorAt(0.5, QColor(255, 255, 255, min(255, round((40 if dark else 70) * light))))
         spot.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.fillPath(path, spot)
     edge = QLinearGradient(rect.topLeft(), rect.bottomLeft())
@@ -299,10 +298,10 @@ def paint_glass(
 
 
 def _paint_glass(button: QPushButton) -> None:
-    state: _ButtonState | None = getattr(button, '_glass_state', None)
-    light = state.light.value if state else 0.0
-    sheen = state.sheen.value if state else 0.5
-    press = state.press.value if state else 0.0
+    state = existing_light(button)
+    light = state.hover if state else 0.0
+    sheen = (state.x, state.y) if state else (0.5, 0.0)
+    press = state.press if state else 0.0
     palette = button.palette()
     painter = QPainter(button)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -319,7 +318,9 @@ def _paint_glass(button: QPushButton) -> None:
     path.addRoundedRect(rect, radius, radius)
     # Clear liquid glass: no solid fill, bright rim, sheen that follows the cursor
     rim = palette.color(QPalette.ColorRole.Highlight) if button.isChecked() else None
-    paint_glass(painter, path, rect, palette, light=light, sheen=(sheen, 0.0), rim=rim)
+    paint_glass(painter, path, rect, palette, light=light, sheen=sheen, rim=rim)
+    if state is not None:
+        state.paint_pulses(painter, path, rect)
     painter.setPen(palette.color(QPalette.ColorRole.ButtonText))
     painter.setFont(button.font())
     text_rect = rect.toRect()
@@ -346,8 +347,6 @@ _GLASS_EVENTS = frozenset(
     {
         QEvent.Type.Paint,
         QEvent.Type.Enter,
-        QEvent.Type.Leave,
-        QEvent.Type.MouseMove,
         QEvent.Type.MouseButtonPress,
         QEvent.Type.MouseButtonRelease,
     }
@@ -376,6 +375,11 @@ class SlidingTabRail(QWidget):
         super().__init__(bar.parentWidget())
         self._bar = bar
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        # The bar receives the mouse; its light is painted here
+        bar._glass_surface = True  # type: ignore[attr-defined]  # noqa: SLF001
+        bar._glass_repaint = self  # type: ignore[attr-defined]  # noqa: SLF001
+        # Glass paint_tab leaves this bar's tab backgrounds to the rail's gliding pill
+        bar._mvsdsion_rail = self  # type: ignore[attr-defined]  # noqa: SLF001
         self._pill = QRectF()
         self._from = QRectF()
         self._to = QRectF()
@@ -445,11 +449,21 @@ class SlidingTabRail(QWidget):
         bounds = QRectF(self.rect()).adjusted(0.5, 1.5, -0.5, -4.5)
         frame = QPainterPath()
         frame.addRoundedRect(bounds, 14, 14)
-        paint_glass(painter, frame, bounds, palette, body=0.7)
+        lit = existing_light(self._bar)
+        hover = lit.hover if lit else 0.0
+        sheen = (lit.x, lit.y) if lit else (0.5, 0.0)
+        paint_glass(painter, frame, bounds, palette, light=0.6 * hover, sheen=sheen, body=0.7)
+        if lit is not None:
+            lit.paint_pulses(painter, frame, bounds, 0.7)
         if not self._pill.isNull():
             pill = QPainterPath()
             pill.addRoundedRect(self._pill, 10, 10)
-            paint_glass(painter, pill, self._pill, palette, light=0.6, body=1.6)
+            # The pill catches the same light, mapped into its own rect
+            local = (
+                (bounds.left() + bounds.width() * sheen[0] - self._pill.left()) / max(1.0, self._pill.width()),
+                (bounds.top() + bounds.height() * sheen[1] - self._pill.top()) / max(1.0, self._pill.height()),
+            )
+            paint_glass(painter, pill, self._pill, palette, light=0.6 + 0.4 * hover, sheen=local, body=1.6)
         painter.end()
 
 

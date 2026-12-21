@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Final, Literal
 
+# Widget style
 type AppearanceStyle = Literal['Fusion', 'Glass']
 
 STYLES: Final[tuple[AppearanceStyle, ...]] = ('Fusion', 'Glass')

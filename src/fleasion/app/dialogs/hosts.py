@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import html
-import importlib
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QLabel,
@@ -24,12 +22,14 @@ from fleasion.app.error_details import (
 )
 from fleasion.app.repairs import run_privileged_hosts_cleanup
 from fleasion.localization import tr
+from fleasion.proxy.roblox_hosts import INTERCEPT_HOSTS
+from fleasion.proxy.types import ProxyStartError
 from fleasion.utils import (
     app_discord,
-    get_icon_path,
     log_buffer,
     open_folder,
 )
+lazy from fleasion.proxy.system import hosts_file, processes
 
 if TYPE_CHECKING:
     from fleasion.app.compatibility import VoidCallback
@@ -95,12 +95,11 @@ def show_oversized_hosts_file_dialog(
             msg.hide()
 
         if repaired:
-            proxy_master = importlib.import_module('fleasion.proxy.master')
-            repaired_size = proxy_master.hosts_file_size()
+            repaired_size = hosts_file.hosts_file_size()
             if (
                 repaired_size is not None
                 and repaired_size <= limit
-                and not proxy_master.has_stale_hosts_entries()
+                and not hosts_file.has_stale_hosts_entries()
             ):
                 log_buffer.log('Hosts', 'Verified oversized hosts file was repaired successfully')
                 if on_repaired is not None:
@@ -110,7 +109,7 @@ def show_oversized_hosts_file_dialog(
         failure_details = dict(details)
         failure_details.update(
             {
-                'error_code': 'hosts_file_repair_failed',
+                'error_code': ProxyStartError.HOSTS_FILE_REPAIR_FAILED,
                 'error': tr('app.hosts.oversized.repair_failed_manual'),
             }
         )
@@ -156,18 +155,16 @@ def show_hosts_capacity_dialog(details: ErrorDetails) -> None:
 
 def show_env_proxy_stale_hosts_dialog() -> bool:
     """Offer a one-shot privileged repair for oversized or stale Env Proxy hosts entries."""
-    proxy_master = importlib.import_module('fleasion.proxy.master')
-
-    if proxy_master.other_proxy_owner_alive():
+    if processes.other_proxy_owner_alive():
         log_buffer.log(
             'Hosts',
             'Skipped Env Proxy stale hosts prompt because another proxy owns the hosts file',
         )
         return True
     oversized_details: ErrorDetails = {}
-    if proxy_master.hosts_file_is_oversized(oversized_details):
+    if hosts_file.hosts_file_is_oversized(oversized_details):
         return show_oversized_hosts_file_dialog(oversized_details)
-    if not proxy_master.has_stale_hosts_entries(set(proxy_master.INTERCEPT_HOSTS)):
+    if not hosts_file.has_stale_hosts_entries(set(INTERCEPT_HOSTS)):
         return True
 
     parent = visible_parent_widget()
@@ -207,7 +204,7 @@ def show_env_proxy_stale_hosts_dialog() -> bool:
         msg.hide()
 
     if repaired:
-        if not proxy_master.has_stale_hosts_entries(set(proxy_master.INTERCEPT_HOSTS)):
+        if not hosts_file.has_stale_hosts_entries(set(INTERCEPT_HOSTS)):
             log_buffer.log('Hosts', 'Verified stale Env Proxy hosts entries were removed')
             return True
         detail = tr('app.hosts.stale.cleanup_still_present')
@@ -279,9 +276,6 @@ def show_hosts_write_exhausted_dialog(details: ErrorDetails) -> None:
             tr('app.click_here_to_open_directory'), QMessageBox.ButtonRole.ActionRole
         )
         msg.addButton(QMessageBox.StandardButton.Ok)
-
-        if icon_path := get_icon_path():
-            msg.setWindowIcon(QIcon(str(icon_path)))
 
         for label in msg.findChildren(QLabel):
             label.setTextInteractionFlags(
@@ -367,9 +361,6 @@ def show_linux_hosts_read_only_dialog(details: ErrorDetails) -> None:
         log_buffer.log('Hosts', 'Copied Nix extraHosts snippet to clipboard')
 
     copy_button.clicked.connect(_copy_nix_snippet)
-
-    if icon_path := get_icon_path():
-        msg.setWindowIcon(QIcon(str(icon_path)))
 
     for label in msg.findChildren(QLabel):
         label.setTextInteractionFlags(

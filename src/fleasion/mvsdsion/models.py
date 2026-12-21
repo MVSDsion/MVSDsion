@@ -402,6 +402,7 @@ class SyncSnapshot:
     icon: str = ''  # App icon (base64 PNG) uploaded on the website; '' = built-in
     discord: str = ''  # Discord invite set on the website; '' = built-in
     credits: str = ''  # Credits text for the About window, set on the website
+    update_repo: str = ''  # GitHub repo the app checks for updates; '' = built-in
 
     @classmethod
     def from_data(cls, value: object, *, synced_at: str = '') -> SyncSnapshot:
@@ -434,6 +435,7 @@ class SyncSnapshot:
             icon=icon if isinstance(icon := value.get('icon', ''), str) and len(icon) <= _MAX_ICON else '',
             discord=discord[:200] if isinstance(discord := value.get('discord', ''), str) else '',
             credits=credits[:1000] if isinstance(credits := value.get('credits', ''), str) else '',
+            update_repo=repo[:200] if isinstance(repo := value.get('update_repo', ''), str) else '',
         )
 
     def category(self, name: str) -> CategoryInfo | None:
@@ -452,6 +454,7 @@ class SyncSnapshot:
             'icon': self.icon,
             'discord': self.discord,
             'credits': self.credits,
+            'update_repo': self.update_repo,
         }
 
 

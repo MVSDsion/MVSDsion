@@ -3,16 +3,17 @@
 Mirrors the proxy's real precedence so the reported winner is what players
 actually get: any replacement beats a removal, local files beat CDN URLs, CDN
 URLs beat ID swaps, and within a mode the config enabled later overwrites the
-earlier one (``ConfigManager.get_all_replacements`` uses dict updates).
+earlier one (``compile_rules`` uses dict updates).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from itertools import chain, combinations
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Protocol, override
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -24,35 +25,35 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+lazy from libfleasion.animation import Rig
 
-from fleasion.config.manager import (
-    ANIMATION_TYPE_KEYS,
-    ASSET_TYPE_KEYS,
-    ASSET_TYPE_NAMES,
-    TEXTUREPACK_TYPE_KEY,
-    VIRTUAL_ANIMATION_KEYS,
-    replacement_rule_claims,
-)
+from fleasion.config.replacements import VIRTUAL_ANIMATION_KEYS, replacement_rule_claims
+from fleasion.config.types import ReplacementMode as Mode
 from fleasion.localization import tr
+from fleasion.utils.animation.rig import VIRTUAL_ANIMATION_RIGS
+from fleasion.utils.roblox.asset_types import ANIMATION_TYPES, AssetType
+from fleasion.widgets.state_motion import HOVER, level
+from fleasion.widgets.text import tone_color
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from fleasion.config.types import ReplacementMode as Mode, ReplacementsSignature as Signature
-    from fleasion.utils.json_types import JsonObject as Rule
+    from PySide6.QtGui import QPaintEvent
 
-type AnimationRig = Literal['R6', 'R15', 'unknown']
+    from fleasion.config.types import ReplacementsSignature as Signature
+    from fleasion.utils.formats.json_types import JsonObject as Rule
 
-_RANK: Final[dict[Mode, int]] = {'remove': 0, 'id': 1, 'cdn': 2, 'local': 3}
+_RANK: Final[dict[Mode, int]] = {Mode.REMOVE: 0, Mode.ID: 1, Mode.CDN: 2, Mode.LOCAL: 3}
 _REFRESH_MS: Final = 1500
+_BADGE_RADIUS: Final = 8.0
 
 
 class RuleSource(Protocol):
-    """The parts of ConfigManager the checker needs."""
+    """The enabled rules the checker compares, as ``ConfigProfiles`` serves them."""
 
     def iter_enabled_rules(self) -> Iterator[tuple[str, int, Rule]]: ...
 
-    def enabled_configs_signature(self) -> Signature: ...
+    def enabled_signature(self) -> Signature: ...
 
 
 @dataclass(frozen=True)
@@ -88,18 +89,19 @@ class Conflict:
 
 def rule_mode(rule: Rule) -> Mode:
     """Effective mode, treating an empty target as a removal like the proxy does."""
-    mode = str(rule.get('mode', 'id'))
+    mode = str(rule.get('mode', Mode.ID))
     if 'remove' in rule and 'mode' not in rule:
-        mode = 'remove' if rule.get('remove') else 'id'
+        mode = Mode.REMOVE if rule.get('remove') else Mode.ID
     empty_target = (
-        (mode == 'cdn' and not rule.get('cdn_url'))
-        or (mode == 'local' and not rule.get('local_path'))
-        or (mode == 'id' and rule.get('with_id') is None)
+        (mode == Mode.CDN and not rule.get('cdn_url'))
+        or (mode == Mode.LOCAL and not rule.get('local_path'))
+        or (mode == Mode.ID and rule.get('with_id') is None)
     )
     if empty_target:
-        return 'remove'
-    known: dict[str, Mode] = {'remove': 'remove', 'id': 'id', 'cdn': 'cdn', 'local': 'local'}
-    return known.get(mode, 'id')
+        return Mode.REMOVE
+
+    # Unknown modes count as ID rules, the proxy's default
+    return Mode(mode) if mode in Mode else Mode.ID
 
 
 @dataclass(frozen=True)
@@ -109,7 +111,7 @@ class _RequestScope:
     asset_id: int | None = None
     asset_types: frozenset[int] | None = None
     texpack_slot: int | None = None
-    animation_rigs: frozenset[AnimationRig] | None = None
+    animation_rigs: frozenset[Rig] | None = None
 
     def overlaps(self, other: _RequestScope) -> bool:
         """Whether one request can satisfy both matching-key constraints."""
@@ -141,16 +143,11 @@ def _request_scope(key: str) -> _RequestScope | None:
     not that the request has no type or TexturePack slot.
     """
     if key in VIRTUAL_ANIMATION_KEYS:
-        rigs: dict[str, AnimationRig] = {
-            'R6Animation': 'R6',
-            'R15Animation': 'R15',
-            'NonPlayerAnimation': 'unknown',
-        }
-        rig = rigs[key]
-        return _RequestScope(asset_types=ANIMATION_TYPE_KEYS, animation_rigs=frozenset({rig}))
+        rig = VIRTUAL_ANIMATION_RIGS[key]
+        return _RequestScope(asset_types=ANIMATION_TYPES, animation_rigs=frozenset({rig}))
     if key.isdigit():
         value = int(key)
-        if value in ASSET_TYPE_KEYS:
+        if value in AssetType:
             return _RequestScope(asset_types=frozenset({value}))
         return _RequestScope(asset_id=value)
     prefix, sep, suffix = key.partition(':')
@@ -162,7 +159,7 @@ def _request_scope(key: str) -> _RequestScope | None:
         and suffix == str(int(suffix))
         and (not prefix.isdigit() or prefix == str(int(prefix)))
     ):
-        texturepack_types = frozenset({TEXTUREPACK_TYPE_KEY})
+        texturepack_types = frozenset({AssetType.TexturePack})
         if prefix == 'TexturePack':
             return _RequestScope(asset_types=texturepack_types, texpack_slot=int(suffix))
         if prefix.isdigit():
@@ -170,6 +167,12 @@ def _request_scope(key: str) -> _RequestScope | None:
                 asset_id=int(prefix), asset_types=texturepack_types, texpack_slot=int(suffix)
             )
     return None
+
+
+def _key_label(key: str) -> str:
+    """A rule key as a conflict names it: an asset type by its name, anything else as it is."""
+    asset_type = AssetType.of(int(key)) if key.isdigit() else None
+    return key if asset_type is None else asset_type.name
 
 
 def find_conflicts(source: RuleSource) -> list[Conflict]:
@@ -224,17 +227,8 @@ def find_conflicts(source: RuleSource) -> list[Conflict]:
         found = [*claims[left], *claims[right]]
         if len({claim.config for claim in found}) <= 1:
             continue
-        left_label = (
-            ASSET_TYPE_NAMES.get(int(left), left).title()
-            if left.isdigit() and int(left) in ASSET_TYPE_KEYS
-            else left
-        )
-        right_label = (
-            ASSET_TYPE_NAMES.get(int(right), right).title()
-            if right.isdigit() and int(right) in ASSET_TYPE_KEYS
-            else right
-        )
-        conflicts.append(Conflict(f'{left_label} / {right_label}', found, potential=True))
+        label = f'{_key_label(left)} / {_key_label(right)}'
+        conflicts.append(Conflict(label, found, potential=True))
 
     conflicts.sort(key=lambda conflict: (conflict.winner.config, conflict.asset))
     return conflicts
@@ -294,12 +288,16 @@ class ConflictsDialog(QDialog):
 
 
 class ConflictBadge(QPushButton):
-    """Footer pill that live-updates as configs are toggled or edited."""
+    """Footer pill that live-updates as configs are toggled or edited.
+
+    It paints itself in the warning or success tone, in every theme.
+    """
 
     def __init__(self, source: RuleSource, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName('ConflictBadge')
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
         self._source = source
+        self._clean = True
         self._signature: Signature | None = None
         self.conflicts: list[Conflict] = []
         self.clicked.connect(self.show_dialog)
@@ -311,7 +309,7 @@ class ConflictBadge(QPushButton):
 
     def refresh(self, *, force: bool = False) -> None:
         try:
-            signature = self._source.enabled_configs_signature()
+            signature = self._source.enabled_signature()
         except OSError:
             return
         if signature == self._signature and not force:
@@ -329,10 +327,29 @@ class ConflictBadge(QPushButton):
         else:
             label = tr('ui.gui.conflicts.badge_none')
         self.setText(label)
-        self.setProperty('clean', not (exact or potential))
-        style = self.style()
-        style.unpolish(self)
-        style.polish(self)
+        self._clean = not (exact or potential)
+        self.update()
+
+    @override
+    def paintEvent(self, _event: QPaintEvent, /) -> None:
+        tone = tone_color('success' if self._clean else 'warning', self.palette())
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+
+        def tint(alpha: float) -> QColor:
+            color = QColor(tone)
+            color.setAlphaF(alpha)
+            return color
+
+        # A tinted pill that brightens under the pointer
+        lift = 0.06 * level(self, 'hover', on=self.underMouse() or self.isDown(), fade=HOVER)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(tint(0.45), 1.0))
+        painter.setBrush(tint((0.12 if self._clean else 0.16) + lift))
+        painter.drawRoundedRect(rect, _BADGE_RADIUS, _BADGE_RADIUS)
+        painter.setPen(tone)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.text())
+        painter.end()
 
     def show_dialog(self) -> None:
         self.refresh(force=True)

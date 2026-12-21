@@ -48,7 +48,7 @@ class GrowPop(QWidget):
     ) -> None:
         parent = overlay.parentWidget()
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        # Not mouse-transparent: clicks during the animation must not reach the cards below
         # Opaque: we paint every pixel from cached pictures, nothing below is redrawn
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.setGeometry(overlay.geometry())

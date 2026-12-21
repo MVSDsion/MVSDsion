@@ -1,0 +1,87 @@
+[package]
+name = "libfleasion"
+version = "0.1.0"
+edition = "2024"
+description = "Fleasion's native core, imported from Python as libfleasion"
+publish = false
+
+[features]
+# The Python bindings. Off by default so Rust code can use the crate without
+# PyO3 or libpython; maturin turns it on for the Python package
+python = ["dep:pyo3", "dep:pyo3-build-config"]
+# mimalloc as the global allocator, which reads documents faster than the
+# system's. Off by default so Rust programs choose their own; maturin turns it
+# on for the Python package
+mimalloc = ["dep:mimalloc"]
+
+[dependencies]
+# Every Python-facing type is a PyO3 class. multiple-pymethods lets a type keep
+# its Python methods in its area's python.rs
+pyo3 = { version = "0.30.1", features = ["multiple-pymethods"], optional = true }
+
+# mimalloc for the `mimalloc` feature, which is mimalloc 3 from 0.1.52
+mimalloc = { version = "0.1.52", default-features = false, optional = true }
+
+# TLS record protection and key derivation, all pure Rust
+aes-gcm = "0.11.1"
+chacha20poly1305 = "0.11.0"
+hmac = "0.13.0"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+getrandom = "0.4.3"
+
+# Fast substring search over process memory, for one needle and for several
+# client randoms at once
+memchr = "2.8.3"
+aho-corasick = "1.1.5"
+
+# Asset compression, all pure Rust: LZ4 blocks in RBXM chunks and Firefox
+# session files, Zstandard frames, and gzip-wrapped assets
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+
+# Textures: PNG output, image input for conversions and previews, all pure
+# Rust, and libktx loaded at run time for Basis transcoding
+png = "0.18.1"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tga", "webp"] }
+libloading = "0.9.1"
+
+# Roblox documents: RBXMX parsing, BinaryString and SharedString encoding,
+# and the MD5 hashes shared strings are keyed by
+quick-xml = "0.42.0"
+base64 = "0.23.1"
+md-5 = "0.11.0"
+
+# FileMesh geometry, transforms and glTF metadata
+draco-core = { version = "2.5.1", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
+glam = "0.25"
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-link = "0.2"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+pyo3-build-config = { version = "0.30.1", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[lints.clippy]
+unwrap_used = "warn"
+# Functions with more than one statement end in an explicit return
+needless_return = "allow"

@@ -44,11 +44,10 @@ _OPENGL_HIDDEN_IMPORTS = [
 ]
 
 _COMPILED_HIDDEN_IMPORTS = [
-    'DracoPy',
     'certifi',
+    'compression.zstd',
     'numpy',
     'orjson',
-    'zstandard',
 ]
 
 # These third-party modules are loaded through importlib at runtime. PyInstaller
@@ -89,21 +88,6 @@ _NUMPY_EXCLUDES = [
     'numpy._pyinstaller.tests',
     'numpy.conftest',
     'numpy.f2py',
-]
-
-_ZSTANDARD_EXCLUDES = [
-    'zstandard._cffi',
-    'zstandard.backend_cffi',
-]
-
-# NumPy's native extensions are sensitive to binary rewriting.  Keep them
-# uncompressed so endpoint security products and older Windows loaders see the
-# original wheel binaries after PyInstaller extracts the one-file bundle.
-_NUMPY_UPX_EXCLUDES = [
-    'numpy/*.pyd',
-    'numpy/*/*.pyd',
-    'numpy/*/*/*.pyd',
-    'numpy.libs/*.dll',
 ]
 
 _QT_EXCLUDES = [
@@ -152,6 +136,10 @@ _QT_EXCLUDES = [
     'PySide6.QtUiTools',
 ]
 
+# Only the Linux file dialogs talk to D-Bus
+if not sys.platform.startswith('linux'):
+    _QT_EXCLUDES.append('PySide6.QtDBus')
+
 _UNUSED_QT_RUNTIME_NAMES = {
     'libqpdf.so',
     'libqtiff.so',
@@ -164,11 +152,10 @@ _UNUSED_QT_RUNTIME_NAMES = {
     'QtPdf.framework',
 }
 
+# Linux and macOS wheels keep translations under Qt/, Windows wheels do not
 _UNUSED_QT_RUNTIME_PATH_PARTS = (
-    '/PySide6/Qt/translations/',
-    '\\PySide6\\Qt\\translations\\',
     'PySide6/Qt/translations/',
-    'PySide6\\Qt\\translations\\',
+    'PySide6/translations/',
 )
 
 _HOST_AUDIO_LIB_PREFIXES = (
@@ -199,6 +186,31 @@ _UNUSED_LINUX_QT_VIRTUAL_KEYBOARD_NAMES = {
     'libQt6VirtualKeyboardQml.so.6',
     'libqtvirtualkeyboardplugin.so',
 }
+
+# The one-file build extracts everything again on every launch, and Defender
+# scans each new file, so data nothing reads slows down every Windows startup
+_UNUSED_WINDOWS_PATH_PREFIXES = (
+    'tzdata/',  # dateutil only parses ISO timestamps with explicit offsets here
+    'OpenGL/DLLS/',  # freeglut and GLE, while Qt creates every GL context
+    'pythonwin/',  # The MFC GUI bindings of pywin32
+    'mfc140u.dll',
+)
+
+# Pulled in only by the virtual-keyboard input plugin, as on Linux
+_UNUSED_WINDOWS_QT_VIRTUAL_KEYBOARD_NAMES = {
+    'Qt6Qml.dll',
+    'Qt6QmlMeta.dll',
+    'Qt6QmlModels.dll',
+    'Qt6QmlWorkerScript.dll',
+    'Qt6Quick.dll',
+    'Qt6VirtualKeyboard.dll',
+    'qtvirtualkeyboardplugin.dll',
+}
+
+# sounddevice ships every architecture and an ASIO build beside each, but the
+# x64 executable only loads this one
+_WINDOWS_PORTAUDIO_DIR = '_sounddevice_data/portaudio-binaries/'
+_WINDOWS_PORTAUDIO_NAME = 'libportaudio64bit.dll'
 
 
 def _run_pyinstaller_spec(spec_path: str, *, env: dict[str, str] | None = None) -> None:
@@ -260,14 +272,9 @@ def _entry_name_matches(entry: TocEntry, names: set[str]) -> bool:
 
 
 def _entry_path_contains(entry: TocEntry, path_parts: tuple[str, ...]) -> bool:
-    for part in entry[:2]:
-        text = str(part)
-        normalised = text.replace('\\', '/')
-        if any(path_part in text for path_part in path_parts):
-            return True
-        if 'PySide6/Qt/translations/' in normalised:
-            return True
-    return False
+    return any(
+        path_part in str(part).replace('\\', '/') for part in entry[:2] for path_part in path_parts
+    )
 
 
 def _is_unused_qt_runtime_entry(entry: TocEntry) -> bool:
@@ -279,6 +286,16 @@ def _is_unused_qt_runtime_entry(entry: TocEntry) -> bool:
 
 def _entry_name_startswith(entry: TocEntry, prefixes: tuple[str, ...]) -> bool:
     return any(Path(str(part)).name.startswith(prefixes) for part in entry[:2])
+
+
+def _is_unused_windows_entry(entry: TocEntry) -> bool:
+    # Only the bundled name, since source paths depend on the build machine
+    name = str(entry[0]).replace('\\', '/')
+    if name.startswith(_WINDOWS_PORTAUDIO_DIR):
+        return not name.endswith(f'/{_WINDOWS_PORTAUDIO_NAME}')
+    return name.startswith(_UNUSED_WINDOWS_PATH_PREFIXES) or _entry_name_matches(
+        entry, _UNUSED_WINDOWS_QT_VIRTUAL_KEYBOARD_NAMES
+    )
 
 
 def _drop_entries[TocItem: tuple[object, ...]](
@@ -325,11 +342,6 @@ elif sys.platform.startswith('linux'):
 _macos_target_arch = (
     os.environ.get('MACOS_TARGET_ARCH', 'universal2') if sys.platform == 'darwin' else None
 )
-# Keep UPX's size savings for the Windows one-file build, but leave the native
-# Qt/PyQt graphics stack byte-for-byte as shipped by its wheels. The dashboard
-# no longer depends on OpenGL at startup, so there is no reason to disable UPX
-# for unrelated binaries while we diagnose driver-specific preview failures.
-_use_upx = sys.platform == 'win32'
 _bundled_macos_helpers = {
     'arm64': Path('dist/fleasion-proxy-helper-arm64'),
     'x86_64': Path('dist/fleasion-proxy-helper-x86_64'),
@@ -341,7 +353,6 @@ datas: list[CollectionEntry] = [
     ('src/fleasion/fleasionlogoHR.ico', '.'),
     ('src/fleasion/fleasionlogoHR.icns', '.'),
     ('src/fleasion/macos_proxy_helper_daemon.py', '.'),
-    ('src/fleasion/cache/tools/animpreview', 'tools/animpreview'),
     ('src/fleasion/modifications/bundled/empty.mp3', 'fleasion/modifications/bundled'),
     ('src/fleasion/modifications/bundled/empty.ogg', 'fleasion/modifications/bundled'),
     ('src/fleasion/modifications/bundled/empty.mesh', 'fleasion/modifications/bundled'),
@@ -350,31 +361,29 @@ datas: list[CollectionEntry] = [
 datas.extend(copy_metadata('fleasion'))
 binaries: list[CollectionEntry] = []
 if sys.platform == 'win32':
-    binaries.append(('src/fleasion/cache/tools/ktx_to_png/ktx.dll', '.'))
+    # libfleasion loads libktx from the directory of its own compiled module
+    binaries.append(('libfleasion/python/libfleasion/ktx.dll', 'libfleasion'))
 hiddenimports: list[str] = _runtime_fleasion_modules()
 
-# Ruff's import-outside-top-level cleanup converted many feature imports to
-# importlib.import_module(). PyInstaller cannot reliably infer all of those
-# lazy edges, so include every Fleasion runtime module explicitly. Build
-# orchestration and privileged-helper entry points are excluded above.
+# PyInstaller follows PEP 810 `lazy import` statements like eager ones, but a
+# few modules are still imported by a name built at runtime (translation
+# tables). Include every
+# Fleasion runtime module so those stay bundled. Build orchestration and
+# privileged-helper entry points are excluded above
 
 # NumPy is imported from feature modules that are not all reached during the
 # launcher import walk. Its hidden import invokes PyInstaller's NumPy hook,
 # which collects the native runtime without pulling in tests and build tools.
-
-# lz4.__init__ imports the platform-specific lz4._version extension during
-# package initialization. Some Windows PyInstaller analyses have omitted that
-# extension even when lz4.block itself was discovered, causing the replacement
-# process used by Env Proxy -> Hosts File mode switches to die before main().
-# Collect the package as a unit so _version and block/frame native modules are
-# guaranteed to travel with the frozen executable.
-_collect_package('lz4')
 
 # Keep Qt collection narrow. collect_all('PySide6') pulls in QML/QtQuick,
 # Designer, SQL drivers, multimedia, translations, and other modules that the
 # app does not use, which more than doubles the one-file executable size
 hiddenimports.extend(_QT_HIDDEN_IMPORTS)
 hiddenimports.extend(_LAZY_RUNTIME_HIDDEN_IMPORTS)
+
+# Every libfleasion area is a module of its own, adopted from the compiled
+# one on import, and several are only imported lazily
+hiddenimports.extend(collect_submodules('libfleasion'))
 
 # PyOpenGL resolves platform backends dynamically. The upstream PyInstaller
 # hook includes GLX on Linux, but Wayland sessions can select EGL instead
@@ -394,6 +403,23 @@ if sys.platform == 'win32':
     # win32 extensions (pywin32) - needed for .ROBLOSECURITY cookie decryption
     hiddenimports.extend(_WINDOWS_HIDDEN_IMPORTS)
 elif sys.platform == 'darwin':
+    # Rosemary loads SDL3 with dlopen instead of a link-time dependency
+    # Bundle an independently verified universal dylib in Fleasion.app
+    from fleasion.scripts.macos_sdl3 import (  # noqa: PLC0415
+        SDL3_LICENSE_NAME,
+        SDL3_LIBRARY_NAME,
+        SDL3_METALLIB_NAME,
+        SDL3_STAGING_DIR,
+        verified_payload,
+    )
+
+    if not verified_payload():
+        msg = 'Missing verified SDL3 runtime; build Fleasion using uv run build'
+        raise SystemExit(msg)
+    binaries.append((str(SDL3_STAGING_DIR / SDL3_LIBRARY_NAME), 'rosemary-libs'))
+    datas.extend((str(SDL3_STAGING_DIR / filename), 'rosemary-libs') for filename in (
+        SDL3_LICENSE_NAME, SDL3_METALLIB_NAME,
+    ))
     _build_macos_helper(_macos_target_arch)
     _wanted_macos_helpers = (
         [_bundled_macos_helpers[_macos_target_arch]]
@@ -433,14 +459,17 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=['pyinstaller_hooks'],
     hooksconfig={},
-    runtime_hooks=['pyinstaller_hooks/rthook_zstandard_cext.py'],
-    excludes=[*_BASE_EXCLUDES, *_NUMPY_EXCLUDES, *_QT_EXCLUDES, *_ZSTANDARD_EXCLUDES],
+    runtime_hooks=[],
+    excludes=[*_BASE_EXCLUDES, *_NUMPY_EXCLUDES, *_QT_EXCLUDES],
     noarchive=False,
     optimize=0,
 )
 
 a.binaries = _drop_entries(a.binaries, _is_unused_qt_runtime_entry)
 a.datas = _drop_entries(a.datas, _is_unused_qt_runtime_entry)
+if sys.platform == 'win32':
+    a.binaries = _drop_entries(a.binaries, _is_unused_windows_entry)
+    a.datas = _drop_entries(a.datas, _is_unused_windows_entry)
 if sys.platform.startswith('linux'):
     # The Qt virtual-keyboard plugin pulls in otherwise unused QML/Qt Quick
     # libraries; retain desktop input-method plugins such as IBus and Compose
@@ -495,21 +524,9 @@ exe = EXE(
     # Stripping corrupts patchelf-modified wheel libs (numpy's OpenBLAS: "ELF load
     # command address/offset not page-aligned"), so keep them as shipped
     strip=False,
-    upx=_use_upx,
-    upx_exclude=[
-        *_NUMPY_UPX_EXCLUDES,
-        'Qt6Core.dll',
-        'Qt6Gui.dll',
-        'Qt6Widgets.dll',
-        'Qt6Network.dll',
-        'Qt6OpenGL.dll',
-        'Qt6Svg.dll',
-        'PySide6/*.pyd',
-        'qwindows.dll',
-        'opengl32sw.dll',
-        'libEGL.dll',
-        'libGLESv2.dll',
-    ],
+    # UPX packs DLLs smaller, but they load and scan slower, which cost over a
+    # second on every Windows launch
+    upx=False,
     runtime_tmpdir=None,
     console=False,  # no console window for end users
     exclude_binaries=sys.platform == 'darwin' or _onedir,
@@ -546,7 +563,7 @@ if sys.platform == 'darwin':
         a.binaries,
         a.datas,
         strip=False,
-        upx=_use_upx,
+        upx=False,
         name='Fleasion',
     )
     app = BUNDLE(

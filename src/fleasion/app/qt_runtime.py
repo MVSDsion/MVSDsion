@@ -19,7 +19,7 @@ from fleasion.utils import (
 )
 
 if sys.platform.startswith('linux'):
-    from fleasion.utils import platform_linux
+    from fleasion.utils.linux import desktop as platform_linux
 else:
     platform_linux = None
 
@@ -28,6 +28,9 @@ def configure_opengl_for_legacy_viewers() -> None:
     """Set only platform policy needed by future OpenGL preview widgets."""
     if sys.platform.startswith('linux'):
         os.environ.setdefault('QT_OPENGL', 'desktop')
+        # MVSDsion renders no 3D previews. Without GLX, Qt cannot hit its fatal
+        # "Could not initialize GLX" abort on drivers that lack a matching config
+        os.environ.setdefault('QT_XCB_GL_INTEGRATION', 'none')
 
 
 def linux_gui_dependency_packages() -> list[str]:

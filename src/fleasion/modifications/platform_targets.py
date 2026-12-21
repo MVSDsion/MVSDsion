@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-import importlib
 import ntpath
 import sys
 import zipfile
 from pathlib import Path
+
+from fleasion.utils.linux.client_keys import LinuxClientKey
+lazy from fleasion.utils import paths
+lazy from fleasion.utils.linux import client_registry as linux_clients, desktop as platform_linux
 
 SOBER_TARGET_PATHS: dict[str, str] = {
     r'PlatformContent\pc\textures\sky\sky512_bk.tex': 'android/textures/sky/sky512_bk.tex',
@@ -80,16 +83,13 @@ def _linux_resource_client_key(resource_dir: Path) -> str | None:
         return None
     root = Path(resource_dir)
     try:
-        linux_clients = importlib.import_module('fleasion.utils.linux_clients')
-        paths = importlib.import_module('fleasion.utils.paths')
-        platform_linux = importlib.import_module('fleasion.utils.platform_linux')
         for descriptor in linux_clients.LINUX_CLIENTS:
             if descriptor.paths(home=paths.USER_HOME).owns_resource_path(root):
                 return descriptor.key
         # Preserve the narrow legacy Sober adapter used by tests and existing
         # installations whose Flatpak metadata is temporarily unavailable.
         if platform_linux.is_sober_resource_dir(root):
-            return 'sober'
+            return LinuxClientKey.SOBER
     except ImportError, AttributeError, OSError:
         return None
     return None
@@ -97,7 +97,7 @@ def _linux_resource_client_key(resource_dir: Path) -> str | None:
 
 def _target_path_for_client(client_key: str | None, target_path: str | Path) -> str:
     normalised = _normalise_relative_target(target_path)
-    if client_key == 'sober':
+    if client_key == LinuxClientKey.SOBER:
         return _SOBER_TARGET_LOOKUP.get(normalised.casefold(), normalised)
     return normalised
 
@@ -168,10 +168,9 @@ def _read_zip_member(archive_path: Path, member: str) -> bytes | None:
 
 def _sober_platform_paths() -> tuple[Path, Path] | None:
     try:
-        platform_linux = importlib.import_module('fleasion.utils.platform_linux')
+        return platform_linux.SOBER_DATA_DIR, platform_linux.SOBER_LEGACY_EXE_DIR
     except ImportError, AttributeError:
         return None
-    return platform_linux.SOBER_DATA_DIR, platform_linux.SOBER_LEGACY_EXE_DIR
 
 
 def _read_sober_original_asset(target_path: str | Path) -> bytes | None:
@@ -250,10 +249,9 @@ def _read_sober_original_asset_directory(target_dir: str | Path) -> dict[str, by
 
 def _selected_linux_client_key() -> str:
     try:
-        platform_linux = importlib.import_module('fleasion.utils.platform_linux')
         return platform_linux.selected_linux_client_key()
     except ImportError, AttributeError, OSError, ValueError:
-        return 'sober'
+        return LinuxClientKey.SOBER
 
 
 def read_current_platform_original_asset(
@@ -269,7 +267,7 @@ def read_current_platform_original_asset(
         if resource_dir is not None
         else _selected_linux_client_key()
     )
-    if client_key == 'sober':
+    if client_key == LinuxClientKey.SOBER:
         return _read_sober_original_asset(target_path)
     return None
 
@@ -287,6 +285,6 @@ def read_current_platform_original_directory(
         if resource_dir is not None
         else _selected_linux_client_key()
     )
-    if client_key == 'sober':
+    if client_key == LinuxClientKey.SOBER:
         return _read_sober_original_asset_directory(target_dir)
     return {}

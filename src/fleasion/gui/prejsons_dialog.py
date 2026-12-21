@@ -13,12 +13,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast, override
 
 from PIL import Image, ImageDraw
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QCloseEvent,
-    QEnterEvent,
     QFont,
-    QIcon,
     QImage,
     QMouseEvent,
     QPalette,
@@ -45,23 +43,26 @@ from PySide6.QtWidgets import (
 )
 
 from fleasion.localization import tr
-from fleasion.utils import CLOG_URL, ORIGINALS_DIR, PREJSONS_DIR, REPLACEMENTS_DIR, get_icon_path
-from fleasion.utils.http import http_get
-from fleasion.utils.json_types import (
+from fleasion.utils import CLOG_URL, ORIGINALS_DIR, PREJSONS_DIR, REPLACEMENTS_DIR
+from fleasion.utils.formats.json_types import (
     JsonValue,
     as_object_dict,
     as_object_list,
     require_object_dict,
     require_object_list,
 )
+from fleasion.utils.net.http import http_get
+from fleasion.widgets.card import Card
 from fleasion.widgets.spacing import GAP, PANEL_MARGINS, PANEL_PADDING
+from fleasion.widgets.text import style_text
 
 from .file_drop import FileDropLineEdit
+lazy from . import json_viewer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from fleasion.config.manager import ConfigManager
+    from fleasion.config.settings import Settings
 
 
 type ImportValue = int | str
@@ -82,10 +83,6 @@ def _preserve_int_source(value: object) -> str | int | float:
         msg = 'Expected a number or numeric string'
         raise TypeError(msg)
     return value
-
-
-def _parent_config_manager(parent: object) -> ConfigManager | None:
-    return getattr(parent, 'config_manager', None)
 
 
 def _append_replace_ids(parent: object, ids: list[ImportValue]) -> None:
@@ -505,26 +502,14 @@ THUMB_HEIGHT = 128
 # Game Card Widget
 
 
-class GameCard(QFrame):
+class GameCard(Card):
     """A single game card: thumbnail + name + dates + action buttons."""
-
-    def _apply_style(self, hover: bool = False) -> None:
-        dark = QApplication.palette().color(QPalette.ColorRole.Window).lightness() < 128
-        border = 'rgba(255,255,255,0.22)' if dark else 'rgba(0,0,0,0.18)'
-        bg = (
-            ('rgba(255,255,255,0.07)' if hover else 'rgba(255,255,255,0.04)')
-            if dark
-            else ('rgba(0,0,0,0.06)' if hover else 'transparent')
-        )
-        self.setStyleSheet(f'GameCard {{ border: 1px solid {border}; background: {bg}; }}')
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setMinimumWidth(CARD_WIDTH)
         self.setFixedHeight(CARD_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._apply_style()
         self._game_name = ''
         self._dump_file: Path | None = None
         self._on_delete: Callable[[GameCard], object] | None = None
@@ -574,15 +559,15 @@ class GameCard(QFrame):
         layout.addWidget(self.name_label)
 
         self.created_label = QLabel('')
-        self.created_label.setStyleSheet('color: palette(placeholder-text); font-size: 7pt;')
+        style_text(self.created_label, tone='muted', point_size=7)
         layout.addWidget(self.created_label)
 
         self.updated_label = QLabel('')
-        self.updated_label.setStyleSheet('color: palette(placeholder-text); font-size: 7pt;')
+        style_text(self.updated_label, tone='muted', point_size=7)
         layout.addWidget(self.updated_label)
 
         self.credit_label = QLabel('')
-        self.credit_label.setStyleSheet('color: palette(placeholder-text); font-size: 7pt;')
+        style_text(self.credit_label, tone='muted', point_size=7)
         layout.addWidget(self.credit_label)
 
         layout.addStretch()
@@ -646,39 +631,17 @@ class GameCard(QFrame):
         if action == delete_action and self._on_delete:
             self._on_delete(self)
 
-    @override
-    def enterEvent(self, event: QEnterEvent) -> None:
-        self._apply_style(hover=True)
-        super().enterEvent(event)
-
-    @override
-    def leaveEvent(self, event: QEvent) -> None:
-        self._apply_style()
-        super().leaveEvent(event)
-
 
 # Add Card Widget  (the "+" button at the end of the grid)
 
 
-class AddCard(QFrame):
+class AddCard(Card):
     """Clickable '+' card that opens the import dialog."""
 
     clicked = Signal()
 
-    def _apply_style(self, hover: bool = False) -> None:
-        dark = QApplication.palette().color(QPalette.ColorRole.Window).lightness() < 128
-        border = 'rgba(255,255,255,0.22)' if dark else 'rgba(0,0,0,0.18)'
-        bg = (
-            ('rgba(255,255,255,0.07)' if hover else 'rgba(255,255,255,0.04)')
-            if dark
-            else ('rgba(0,0,0,0.06)' if hover else 'transparent')
-        )
-        self.setStyleSheet(f'AddCard {{ border: 1px solid {border}; background: {bg}; }}')
-
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFrameShape(QFrame.Shape.StyledPanel)
-        self._apply_style()
         self.setMinimumWidth(CARD_WIDTH)
         self.setFixedHeight(CARD_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -689,12 +652,12 @@ class AddCard(QFrame):
 
         plus = QLabel(tr('ui.gui.prejsons_dialog.text'))
         plus.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        plus.setStyleSheet('font-size: 36pt; color: palette(placeholder-text);')
+        style_text(plus, tone='muted', point_size=36)
         layout.addWidget(plus)
 
         sub = QLabel(tr('ui.gui.prejsons_dialog.add_custom_dump'))
         sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sub.setStyleSheet('color: palette(placeholder-text); font-size: 9pt;')
+        style_text(sub, tone='muted', point_size=9)
         layout.addWidget(sub)
 
         self.setLayout(layout)
@@ -705,16 +668,6 @@ class AddCard(QFrame):
             self.clicked.emit()
         super().mousePressEvent(event)
 
-    @override
-    def enterEvent(self, event: QEnterEvent) -> None:
-        self._apply_style(hover=True)
-        super().enterEvent(event)
-
-    @override
-    def leaveEvent(self, event: QEvent) -> None:
-        self._apply_style()
-        super().leaveEvent(event)
-
 
 # PreJsons Dialog
 
@@ -722,8 +675,9 @@ class AddCard(QFrame):
 class PreJsonsDialog(QDialog):
     """Browse available PreJsons as interactive game cards with live thumbnails."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, settings: Settings | None = None) -> None:
         super().__init__(parent)
+        self._settings = settings
         self.setWindowTitle(tr('ui.gui.prejsons_dialog.scraped_games'))
         self.resize(760, 580)
         self.setMinimumSize(640, 480)
@@ -751,15 +705,10 @@ class PreJsonsDialog(QDialog):
         self._last_cols = 0
 
         self._setup_ui()
-        self._set_icon()
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._shutdown_workers)
         self._start_load()
-
-    def _set_icon(self) -> None:
-        if path := get_icon_path():
-            self.setWindowIcon(QIcon(str(path)))
 
     def _setup_ui(self) -> None:
         root = QVBoxLayout()
@@ -778,9 +727,8 @@ class PreJsonsDialog(QDialog):
         root.addLayout(bar)
 
         self.status_label = QLabel(tr('ui.gui.prejsons_dialog.loading'))
-        self.status_label.setStyleSheet(
-            'color: palette(placeholder-text); font-size: 8pt; padding-left: 2px;'
-        )
+        style_text(self.status_label, tone='muted', point_size=8)
+        self.status_label.setContentsMargins(2, 0, 0, 0)
         root.addWidget(self.status_label)
 
         scroll_area = QScrollArea()
@@ -1342,9 +1290,7 @@ class PreJsonsDialog(QDialog):
     # Open JSON in tree viewer
 
     def _fetch_and_open(self, url: str) -> None:
-        parent = self.parent()
-        cfg = _parent_config_manager(parent)
-        if cfg is None or cfg.close_scraped_games_menu_on_open:
+        if self._settings is None or self._settings.close_scraped_games_menu_on_open:
             self.close()
 
         # Local file path - read directly
@@ -1375,10 +1321,6 @@ class PreJsonsDialog(QDialog):
         )
 
     def _open_viewer(self, data: JsonValue, filename: str) -> None:
-        from . import json_viewer
-
-        viewer_class = json_viewer.JsonTreeViewer
-
         parent = self.parent()
 
         def on_ids(ids: list[ImportValue]) -> None:
@@ -1387,14 +1329,13 @@ class PreJsonsDialog(QDialog):
         def on_repl(val: ImportValue) -> None:
             _set_replacement_value(parent, val)
 
-        config_manager = _parent_config_manager(parent)
-        viewer = viewer_class(
+        viewer = json_viewer.JsonTreeViewer(
             None,
             data,
             filename,
             on_import_ids=on_ids,
             on_import_replacement=on_repl,
-            config_manager=config_manager,
+            settings=self._settings,
         )
         viewer.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         viewer.destroyed.connect(self._on_viewer_destroyed)

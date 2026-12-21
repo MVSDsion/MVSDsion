@@ -1,63 +1,57 @@
-"""Own Glass rules at widget roots without rebuilding the application stylesheet."""
+"""Limit Glass style sheets to controls that need extra padding or popup transparency."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QPlainTextEdit, QTextEdit
 from shiboken6 import isValid
 
 if TYPE_CHECKING:
-    from PySide6.QtWidgets import QWidget
-
-# Qt creates combo popups and tooltips itself, so their Python wrappers can be
-# collected while the widget lives on. The original stylesheet stays on the widget
-_ORIGINAL = 'glassOriginalStyleSheet'
+    from PySide6.QtWidgets import QApplication, QWidget
 
 
-class WindowStyles:
+# Qt can recreate a popup's Python wrapper while the native widget stays alive
+_PREFIX = 'glassStylePrefix'
+
+
+class ControlStyles:
     def __init__(self) -> None:
         self._stylesheet = ''
 
     def apply(self, app: QApplication, stylesheet: str) -> None:
         self._stylesheet = stylesheet
-        for widget in app.topLevelWidgets():
-            self.polish(widget)
+        for window in app.topLevelWidgets():
+            if not isValid(window):
+                continue
+            self.polish(window)
+            if window.parentWidget() is None:
+                for kind in (QTextEdit, QPlainTextEdit):
+                    for editor in window.findChildren(kind):
+                        self.polish(editor)
 
     def polish(self, widget: QWidget) -> None:
-        if not isValid(widget):
+        # A root stylesheet forces every child through Qt's stylesheet proxy
+        if not isinstance(widget, QTextEdit | QPlainTextEdit) and not (
+            widget.isWindow() and widget.metaObject().className() == 'QComboBoxPrivateContainer'
+        ):
             return
-        combo_popup = widget.metaObject().className() == 'QComboBoxPrivateContainer'
-        tooltip = widget.windowType() == Qt.WindowType.ToolTip
-        if widget.parentWidget() is not None and not (combo_popup or tooltip):
-            # Parented dialogs and menus inherit their root's rules, too
-            self._restore(widget)
-            return
-        # Native combo and tooltip panels need their own QSS to suppress square fills
-        if not self._stylesheet:
-            return
-        original = widget.property(_ORIGINAL)
-        if not isinstance(original, str):
-            original = widget.styleSheet()
-            widget.setProperty(_ORIGINAL, original)
-        combined = f'{self._stylesheet}\n{original}' if original else self._stylesheet
+
+        previous = widget.property(_PREFIX)
+        local = widget.styleSheet()
+        if isinstance(previous, str):
+            local = local.removeprefix(previous)
+        combined = self._stylesheet + local
         if widget.styleSheet() != combined:
+            widget.setProperty(_PREFIX, self._stylesheet)
             widget.setStyleSheet(combined)
 
-    @staticmethod
-    def _restore(widget: QWidget) -> None:
-        original = widget.property(_ORIGINAL)
-        if isinstance(original, str):
-            # None removes the dynamic property again
-            widget.setProperty(_ORIGINAL, None)
-            widget.setStyleSheet(original)
-
-    def restore(self) -> None:
+    def restore(self, app: QApplication) -> None:
         self._stylesheet = ''
-        app = QApplication.instance()
-        if not isinstance(app, QApplication):
-            return
         for widget in app.allWidgets():
-            if isValid(widget):
-                self._restore(widget)
+            if not isValid(widget):
+                continue
+            prefix = widget.property(_PREFIX)
+            if isinstance(prefix, str):
+                widget.setProperty(_PREFIX, None)
+                widget.setStyleSheet(widget.styleSheet().removeprefix(prefix))

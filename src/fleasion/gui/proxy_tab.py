@@ -8,22 +8,19 @@ import json
 import pathlib
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal, Protocol, cast, override
+from http import HTTPMethod
+from typing import TYPE_CHECKING, Protocol, cast, override
 
 from PySide6.QtCore import QEvent, QItemSelectionModel, QObject, QPoint, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QKeySequence,
-    QPainter,
-    QPaintEvent,
     QShortcut,
     QShowEvent,
-    QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
     QDialog,
     QFileDialog,
     QLabel,
@@ -38,33 +35,33 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from fleasion.gui.page_margins import PageMargins
 from fleasion.localization import tr
+from fleasion.proxy.types import AutoReplaceType, Direction, InterceptAction, RuleDirection
 from fleasion.utils.paths import PROXY_TRAFFIC_FILE
-from fleasion.widgets.spacing import GAP, PANEL_MARGINS
+from fleasion.widgets.spacing import GAP, panel_page_margins
 from fleasion.widgets.tab_footer import TabFooter
+from fleasion.widgets.table_items import NumericSortItem
+from fleasion.widgets.text import style_text
 
-from . import glass
+from .compact_combo import CompactCellComboBox
 from .proxy_tab_ui import Ui_Form as Ui_ProxyTab
 from .rules_dialog_ui import UiDialog as UiRulesDialog
+lazy from . import delete_cache
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from fleasion.config.settings import ColumnTable, Layout, Settings
+    from fleasion.proxy.inspection.traffic import TrafficInspector
     from fleasion.proxy.types import (
         AutoReplaceRule as _AutoReplaceRule,
         ProxyRequestLogEntry as _TrafficEntry,
     )
-    from fleasion.utils.json_types import JsonValue
 
 type _ShortcutHandler = Callable[[], object]
-type _PendingIntercept = tuple[int, str]
-type _PendingResponseKey = tuple[int, str]
+type _PendingResponseKey = tuple[int, Direction]
 type _CompletedResponseKey = tuple[int, bytes | bytearray | None]
-
-
-class ProxyTrafficConfig(Protocol):
-    @property
-    def settings(self) -> dict[str, JsonValue]: ...
-
-    def save(self) -> None: ...
 
 
 def _load_imported_rule_objects(file_path: str) -> list[dict[str, object]]:
@@ -83,17 +80,12 @@ def _load_imported_rule_objects(file_path: str) -> list[dict[str, object]]:
 
 
 class ProxyTrafficSource(Protocol):
+    @property
+    def inspector(self) -> TrafficInspector: ...
+
     def get_auto_replace_rules(self) -> list[_AutoReplaceRule]: ...
 
     def set_auto_replace_rules(self, rules: list[_AutoReplaceRule]) -> None: ...
-
-    def get_env_proxy_traffic(self) -> list[_TrafficEntry]: ...
-
-    def clear_env_proxy_traffic(self) -> None: ...
-
-    def format_env_proxy_request_preview(self, entry: _TrafficEntry) -> str: ...
-
-    def format_env_proxy_response_preview(self, entry: _TrafficEntry) -> str: ...
 
     def get_env_proxy_intercept_match(self) -> str: ...
 
@@ -102,12 +94,6 @@ class ProxyTrafficSource(Protocol):
     def get_env_proxy_intercept_all(self) -> bool: ...
 
     def set_env_proxy_intercept_all(self, enabled: bool) -> None: ...
-
-    def get_env_proxy_pending_intercepts(self) -> list[_PendingIntercept]: ...
-
-    def submit_env_proxy_pending(
-        self, entry_id: int, stage: str, action: str, edited_text: str | None = None
-    ) -> bool: ...
 
     def replay_env_proxy_request(self, entry_id: int, edited_text: str | None = None) -> bool: ...
 
@@ -141,19 +127,19 @@ def _table_headers() -> tuple[str, ...]:
 
 def _direction_options() -> tuple[tuple[str, str], ...]:
     return (
-        (tr('proxy.rules.direction.both'), 'both'),
-        (tr('proxy.rules.direction.request'), 'request'),
-        (tr('proxy.rules.direction.response'), 'response'),
+        (tr('proxy.rules.direction.both'), RuleDirection.BOTH),
+        (tr('proxy.rules.direction.request'), RuleDirection.REQUEST),
+        (tr('proxy.rules.direction.response'), RuleDirection.RESPONSE),
     )
 
 
 def _type_options() -> tuple[tuple[str, str], ...]:
     return (
-        (tr('proxy.rules.type.plain_text'), 'plain'),
-        (tr('proxy.rules.type.regex'), 'regex'),
-        (tr('proxy.rules.type.json_path'), 'json_path'),
-        (tr('proxy.rules.type.query_param'), 'query_param'),
-        (tr('proxy.rules.type.header'), 'header'),
+        (tr('proxy.rules.type.plain_text'), AutoReplaceType.PLAIN),
+        (tr('proxy.rules.type.regex'), AutoReplaceType.REGEX),
+        (tr('proxy.rules.type.json_path'), AutoReplaceType.JSON_PATH),
+        (tr('proxy.rules.type.query_param'), AutoReplaceType.QUERY_PARAM),
+        (tr('proxy.rules.type.header'), AutoReplaceType.HEADER),
     )
 
 
@@ -255,7 +241,7 @@ def _format_status(entry: _TrafficEntry) -> str:
     # Tunneled (non-intercepted) hosts are an opaque TLS pipe to us - we relay
     # bytes without decrypting them, so there's no HTTP status to read off the
     # wire. That's expected, not a dropped/failed request.
-    if entry.get('method') == 'CONNECT':
+    if entry.get('method') == HTTPMethod.CONNECT:
         return 'TUNNEL'
     return '-'
 
@@ -275,19 +261,6 @@ def _format_size(value: float | None) -> str:
 
 def _format_ms(value: float | None) -> str:
     return '' if value is None else f'{value} ms'
-
-
-class _NumericSortItem(QTableWidgetItem):
-    """Table item that sorts on a numeric value instead of its display text."""
-
-    def __init__(self, numeric_val: float, text: str) -> None:
-        super().__init__(text)
-        self.numeric_val = numeric_val
-
-    def __lt__(self, other: QTableWidgetItem) -> bool:
-        if isinstance(other, _NumericSortItem):
-            return self.numeric_val < other.numeric_val
-        return super().__lt__(other)
 
 
 def _status_sort_value(entry: _TrafficEntry) -> int:
@@ -355,7 +328,7 @@ def _set_text_preserving_scroll(text_edit: QTextEdit, text: str) -> None:
 class _TableColumnResizer(QObject):
     """Makes every column of a QTableWidget Interactive-resizable except the
     last one, which has no drag handle and always fills whatever's left -
-    and persists the resizable widths to config_manager.settings[settings_key].
+    and saves the resizable widths as the config's widths for ``table``.
 
     The last column deliberately doesn't use Qt's own Stretch resize mode:
     that doesn't reliably shrink back down once the other columns already
@@ -368,14 +341,14 @@ class _TableColumnResizer(QObject):
         self,
         table: QTableWidget,
         headers: tuple[str, ...],
-        config_manager: ProxyTrafficConfig | None,
-        settings_key: str,
+        layout: Layout | None,
+        settings_table: ColumnTable,
     ) -> None:
         super().__init__(table)
         self._table = table
         self._headers = headers
-        self._config = config_manager
-        self._settings_key = settings_key
+        self._layout = layout
+        self._settings_table: ColumnTable = settings_table
         self._last_col = len(headers) - 1
         self._resizing = False
 
@@ -395,19 +368,17 @@ class _TableColumnResizer(QObject):
         self._resizing = False
 
         header.sectionResized.connect(self._on_resized)
-        table.installEventFilter(self)
+        table.viewport().installEventFilter(self)
 
-    def _load_widths(self) -> dict[str, int]:
-        if self._config is None:
+    def _load_widths(self) -> Mapping[str, int]:
+        if self._layout is None:
             return {}
-        saved = cast('dict[str, object]', self._config.settings.get(self._settings_key, {}))
-        return {k: int(v) for k, v in saved.items() if isinstance(v, (int, float)) and v > 0}
+        return self._layout.column_widths(self._settings_table)
 
     def _save_widths(self, widths: dict[str, int]) -> None:
-        if self._config is None:
+        if self._layout is None:
             return
-        self._config.settings[self._settings_key] = dict(widths)
-        self._config.save()
+        self._layout.set_column_widths(self._settings_table, widths)
 
     def _recompute_last(self) -> None:
         table = self._table
@@ -442,51 +413,14 @@ class _TableColumnResizer(QObject):
                 new_size = clamped
         self._recompute_last()
 
-        widths = self._load_widths()
-        widths[self._headers[logical_index]] = new_size
-        self._save_widths(widths)
+        self._save_widths({**self._load_widths(), self._headers[logical_index]: new_size})
 
     @override
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
-        if obj is self._table and event.type() == QEvent.Type.Resize:
-            # The table's own resize event fires before its viewport's size
-            # has actually caught up - defer to the next event-loop tick.
-            QTimer.singleShot(0, self._recompute_last)
+        if event.type() == QEvent.Type.Resize and not self._resizing:
+            # The viewport already has its final width, including scrollbar changes
+            self._recompute_last()
         return False
-
-
-class _CompactComboBox(QComboBox):
-    """A borderless combo box that blends into a table cell."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setProperty('compactCell', 'true')
-
-    @override
-    def wheelEvent(self, e: QWheelEvent) -> None:
-        e.ignore()
-
-    @override
-    def paintEvent(self, e: QPaintEvent) -> None:
-        if glass.theme.active:
-            super().paintEvent(e)
-            return
-        painter = QPainter(self)
-        # The editor overlaps a table item that still paints its own text
-        # Keep the entire editor opaque even when its popup owns focus
-        painter.fillRect(self.rect(), self.palette().base())
-        if self.hasFocus() or self.underMouse():
-            painter.fillRect(self.rect(), self.palette().alternateBase())
-        painter.setPen(self.palette().text().color())
-        painter.drawText(
-            self.rect().adjusted(6, 0, -18, 0),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            self.currentText(),
-        )
-        arrow_x = self.width() - 12
-        arrow_y = self.height() // 2
-        painter.drawLine(arrow_x - 3, arrow_y - 1, arrow_x, arrow_y + 2)
-        painter.drawLine(arrow_x, arrow_y + 2, arrow_x + 3, arrow_y - 1)
 
 
 class AutoReplaceRulesDialog(QDialog):
@@ -499,12 +433,12 @@ class AutoReplaceRulesDialog(QDialog):
     def __init__(
         self,
         proxy_master: ProxyTrafficSource | None = None,
-        config_manager: ProxyTrafficConfig | None = None,
+        layout: Layout | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._proxy_master = proxy_master
-        self._config = config_manager
+        self._layout = layout
         self.ui = UiRulesDialog()
         self.ui.setup_ui(self)
         self.setWindowTitle(tr('ui.gui.proxy_tab.auto_replace_rules'))
@@ -520,8 +454,8 @@ class AutoReplaceRulesDialog(QDialog):
         self._col_resizer = _TableColumnResizer(
             self.ui.rulesTable,
             _RULES_TABLE_COLUMN_KEYS,
-            self._config,
-            'auto_replace_rules_column_widths',
+            self._layout,
+            'auto_replace_rules',
         )
 
         self._rules: list[_AutoReplaceRule] = (
@@ -543,8 +477,8 @@ class AutoReplaceRulesDialog(QDialog):
     def _default_rule() -> _AutoReplaceRule:
         return {
             'enabled': True,
-            'direction': 'both',
-            'type': 'plain',
+            'direction': RuleDirection.BOTH,
+            'type': AutoReplaceType.PLAIN,
             'match': '',
             'replacement': '',
             'host_filter': '',
@@ -567,10 +501,10 @@ class AutoReplaceRulesDialog(QDialog):
             )
             table.setItem(row, 0, enabled_item)
 
-            direction_box = _CompactComboBox()
+            direction_box = CompactCellComboBox(text_inset=6, arrow_inset=12)
             for label, value in _direction_options():
                 direction_box.addItem(label, value)
-            direction_index = direction_box.findData(rule.get('direction', 'both'))
+            direction_index = direction_box.findData(rule.get('direction', RuleDirection.BOTH))
             direction_box.setCurrentIndex(max(0, direction_index))
 
             def _direction_changed(_index: int, r: int = row) -> None:
@@ -579,10 +513,10 @@ class AutoReplaceRulesDialog(QDialog):
             direction_box.currentIndexChanged.connect(_direction_changed)
             table.setCellWidget(row, 1, direction_box)
 
-            type_box = _CompactComboBox()
+            type_box = CompactCellComboBox(text_inset=6, arrow_inset=12)
             for label, value in _type_options():
                 type_box.addItem(label, value)
-            type_index = type_box.findData(rule.get('type', 'plain'))
+            type_index = type_box.findData(rule.get('type', AutoReplaceType.PLAIN))
             type_box.setCurrentIndex(max(0, type_index))
 
             def _type_changed(_index: int, r: int = row) -> None:
@@ -607,15 +541,15 @@ class AutoReplaceRulesDialog(QDialog):
     def _on_direction_changed(self, row: int) -> None:
         if self._loading or row >= len(self._rules):
             return
-        widget = cast('_CompactComboBox', self.ui.rulesTable.cellWidget(row, 1))
-        self._rules[row]['direction'] = str(widget.currentData() or 'both')
+        widget = cast('CompactCellComboBox', self.ui.rulesTable.cellWidget(row, 1))
+        self._rules[row]['direction'] = str(widget.currentData() or RuleDirection.BOTH)
         self._save()
 
     def _on_type_changed(self, row: int) -> None:
         if self._loading or row >= len(self._rules):
             return
-        widget = cast('_CompactComboBox', self.ui.rulesTable.cellWidget(row, 2))
-        self._rules[row]['type'] = str(widget.currentData() or 'plain')
+        widget = cast('CompactCellComboBox', self.ui.rulesTable.cellWidget(row, 2))
+        self._rules[row]['type'] = str(widget.currentData() or AutoReplaceType.PLAIN)
         self._save()
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
@@ -719,12 +653,15 @@ class ProxyTrafficTab(QWidget):
 
     def __init__(
         self,
-        config_manager: ProxyTrafficConfig | None,
+        settings: Settings | None,
         proxy_master: ProxyTrafficSource | None = None,
         parent: QWidget | None = None,
+        *,
+        layout: Layout | None = None,
     ) -> None:
         super().__init__(parent)
-        self._config = config_manager
+        self._settings = settings
+        self._layout = layout
         self._proxy_master = proxy_master
         self._rules_dialog: AutoReplaceRulesDialog | None = None
 
@@ -735,7 +672,7 @@ class ProxyTrafficTab(QWidget):
         self.ui.verticalLayout_3.setSpacing(0)
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(*PANEL_MARGINS)
+        PageMargins(content_layout, panel_page_margins)
         content_layout.setSpacing(GAP)
         while self.ui.verticalLayout_3.count():
             item = self.ui.verticalLayout_3.takeAt(0)
@@ -748,8 +685,6 @@ class ProxyTrafficTab(QWidget):
             elif (child_widget := item.widget()) is not None:
                 content_layout.addWidget(child_widget)
         self.ui.verticalLayout_3.addWidget(content, 1)
-        self.ui.tableGroupSplitter.setHandleWidth(GAP)
-        self.ui.groupsSplitter.setHandleWidth(GAP)
 
         self.ui.trafficTable.setColumnCount(len(_TABLE_COLUMN_KEYS))
         self.ui.trafficTable.setHorizontalHeaderLabels(_table_headers())
@@ -766,8 +701,8 @@ class ProxyTrafficTab(QWidget):
         self._col_resizer = _TableColumnResizer(
             self.ui.trafficTable,
             _TABLE_COLUMN_KEYS,
-            self._config,
-            'proxy_traffic_column_widths',
+            self._layout,
+            'proxy_traffic',
         )
 
         self.ui.filterEdit.textChanged.connect(self._apply_filter)
@@ -814,22 +749,22 @@ class ProxyTrafficTab(QWidget):
         forward_menu = QMenu(self)
         forward_menu.addAction(
             tr('ui.gui.proxy_tab.forward_selected'),
-            lambda: self._resolve_action('forward', all_rows=False),
+            lambda: self._resolve_action(InterceptAction.FORWARD, all_rows=False),
         )
         forward_menu.addAction(
             tr('ui.gui.proxy_tab.forward_all'),
-            lambda: self._resolve_action('forward', all_rows=True),
+            lambda: self._resolve_action(InterceptAction.FORWARD, all_rows=True),
         )
         self.ui.forwardButton.setMenu(forward_menu)
 
         drop_menu = QMenu(self)
         drop_menu.addAction(
             tr('ui.gui.proxy_tab.drop_selected'),
-            lambda: self._resolve_action('drop', all_rows=False),
+            lambda: self._resolve_action(InterceptAction.DROP, all_rows=False),
         )
         drop_menu.addAction(
             tr('ui.gui.proxy_tab.drop_all'),
-            lambda: self._resolve_action('drop', all_rows=True),
+            lambda: self._resolve_action(InterceptAction.DROP, all_rows=True),
         )
         self.ui.dropButton.setMenu(drop_menu)
 
@@ -837,8 +772,10 @@ class ProxyTrafficTab(QWidget):
         # actually held, replay works on any row. Guarded so typing those
         # letters into the filter/highlight/intercept fields or the request/
         # response boxes never triggers them.
-        self._make_shortcut('A', lambda: self._resolve_action('forward', all_rows=False))
-        self._make_shortcut('D', lambda: self._resolve_action('drop', all_rows=False))
+        self._make_shortcut(
+            'A', lambda: self._resolve_action(InterceptAction.FORWARD, all_rows=False)
+        )
+        self._make_shortcut('D', lambda: self._resolve_action(InterceptAction.DROP, all_rows=False))
         self._make_shortcut('R', self._replay_selected)
 
         self._traffic: list[_TrafficEntry] = []
@@ -868,11 +805,7 @@ class ProxyTrafficTab(QWidget):
         # Set the checkbox and load any previously-saved rows BEFORE wiring
         # the toggled signal, so restoring the saved state doesn't get
         # mistaken for the user flipping it (which would re-save/clear it).
-        preserve_enabled = (
-            bool(self._config.settings.get('proxy_traffic_preserve', False))
-            if self._config is not None
-            else False
-        )
+        preserve_enabled = self._settings is not None and self._settings.proxy_traffic_preserve
         self._preserve_enabled = preserve_enabled
         self._preserved_traffic = _load_preserved_traffic() if preserve_enabled else []
         # Preserved rows use negative synthetic ids (-N..-1) so they can
@@ -911,12 +844,10 @@ class ProxyTrafficTab(QWidget):
         footer_widget = TabFooter()
         footer_layout = footer_widget.content_layout
         warning_label = QLabel(tr('ui.gui.proxy_tab.warning_this_tab_may_expose_your_roblox'))
-        warning_label.setStyleSheet('color: #ffcc66;')
+        style_text(warning_label, tone='warning')
         footer_layout.addWidget(warning_label)
         footer_layout.addStretch()
-        clear_cache_btn = QPushButton(tr('ui.gui.proxy_tab.clear_cache'))
-        clear_cache_btn.clicked.connect(self._clear_roblox_cache)
-        footer_layout.addWidget(clear_cache_btn)
+        footer_layout.addWidget(delete_cache.ClearCacheButton())
         self.ui.verticalLayout_3.addWidget(footer_widget)
 
         self._refresh_traffic()
@@ -934,10 +865,7 @@ class ProxyTrafficTab(QWidget):
         self._traffic_sort_pending = True
 
     def _refresh_traffic(self) -> None:
-        if self._proxy_master is None or not hasattr(self._proxy_master, 'get_env_proxy_traffic'):
-            live = []
-        else:
-            live = self._proxy_master.get_env_proxy_traffic()
+        live = [] if self._proxy_master is None else self._proxy_master.inspector.entries()
         traffic = self._preserved_traffic + live
         if (
             traffic == self._traffic
@@ -987,9 +915,15 @@ class ProxyTrafficTab(QWidget):
         saved_scroll_value = scrollbar.value()
         was_at_bottom = saved_scroll_value >= scrollbar.maximum() - 2
 
-        sort_column = table.horizontalHeader().sortIndicatorSection()
+        header = table.horizontalHeader()
+        sort_column = header.sortIndicatorSection()
+        # In number order every row's key is its ID plus the same display offset.
+        # Resolve the order in Python instead of fetching every item through Qt twice
+        by_id = (
+            sort_column == 0 and table.isSortingEnabled() and len(self._entries_by_id) == len(rows)
+        )
+        descending = header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
         blocker = QSignalBlocker(table)
-        table.setSortingEnabled(False)
         same_rows = (
             len(old_entries) == len(rows)
             and list(old_entries) == list(self._entries_by_id)
@@ -1012,8 +946,19 @@ class ProxyTrafficTab(QWidget):
         removed_rows: list[int] = []
         seen_ids: set[int] = set()
         if incremental:
-            for row in range(table.rowCount()):
-                entry_id = self._row_entry_id(row)
+            previous_ids = sorted(old_entries, reverse=descending) if by_id else None
+
+            # The derived order trusts the table to still match the last render.
+            # Its ends are cheap to check and catch a table changed elsewhere
+            if previous_ids and (
+                self._row_entry_id(0) != previous_ids[0]
+                or self._row_entry_id(len(previous_ids) - 1) != previous_ids[-1]
+            ):
+                incremental = False
+            for row in range(table.rowCount() if incremental else 0):
+                entry_id = (
+                    previous_ids[row] if previous_ids is not None else self._row_entry_id(row)
+                )
                 if entry_id is None or entry_id in seen_ids or entry_id not in old_entries:
                     incremental = False
                     break
@@ -1030,6 +975,11 @@ class ProxyTrafficTab(QWidget):
                         incremental = False
                         break
                     changed_rows.append((row - len(removed_rows), entry))
+        # Keep the live numeric sort for small changes. A bulk rebuild must finish
+        # filling all columns before Qt is allowed to move the rows
+        live_sort = incremental and by_id
+        if not live_sort:
+            table.setSortingEnabled(False)
         if incremental:
             for row in reversed(removed_rows):
                 table.removeRow(row)
@@ -1047,24 +997,27 @@ class ProxyTrafficTab(QWidget):
             display_number = self._display_row_number(entry_id)
             elapsed_ms = entry.get('ms')
             items = (
-                _NumericSortItem(display_number, str(display_number)),
-                _NumericSortItem(entry.get('time') or 0, _format_timestamp(entry.get('time'))),
+                NumericSortItem(display_number, str(display_number)),
+                NumericSortItem(entry.get('time') or 0, _format_timestamp(entry.get('time'))),
                 QTableWidgetItem(entry.get('method', '')),
                 QTableWidgetItem(entry.get('host', '')),
                 QTableWidgetItem(entry.get('path', '')),
-                _NumericSortItem(_status_sort_value(entry), _format_status(entry)),
-                _NumericSortItem(entry.get('size') or 0, _format_size(entry.get('size'))),
-                _NumericSortItem(
+                NumericSortItem(_status_sort_value(entry), _format_status(entry)),
+                NumericSortItem(entry.get('size') or 0, _format_size(entry.get('size'))),
+                NumericSortItem(
                     elapsed_ms if elapsed_ms is not None else -1, _format_ms(elapsed_ms)
                 ),
             )
             brush = _row_brush(entry, highlight_text)
-            for col, item in enumerate(items):
+            # Fill the sort key last, since setting it can immediately move the row
+            for col in reversed(range(len(items))):
+                item = items[col]
                 if col == 0:
                     item.setData(Qt.ItemDataRole.UserRole, entry_id)
                 item.setBackground(brush)
                 table.setItem(row, col, item)
-        table.setSortingEnabled(True)
+        if not live_sort:
+            table.setSortingEnabled(True)
 
         table.clearSelection()
         selection_model = table.selectionModel()
@@ -1072,8 +1025,12 @@ class ProxyTrafficTab(QWidget):
             QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
         )
         current_row = -1
-        for row in range(table.rowCount()):
-            entry_id = self._row_entry_id(row)
+        rows_to_check = table.rowCount() if selected_ids or current_id is not None else 0
+        sorted_ids = (
+            sorted(self._entries_by_id, reverse=descending) if by_id and rows_to_check else None
+        )
+        for row in range(rows_to_check):
+            entry_id = sorted_ids[row] if sorted_ids is not None else self._row_entry_id(row)
             if entry_id in selected_ids:
                 # selectRow() clears any prior selection instead of adding to
                 # it (despite what the Qt docs imply) - selecting through the
@@ -1099,8 +1056,8 @@ class ProxyTrafficTab(QWidget):
             self._loaded_completed_response_key = None
             self.ui.requestText.clear()
             self.ui.responseText.clear()
-            self.ui.requestGroup.setTitle(tr('ui.gui.proxy_tab.request'))
-            self.ui.responseGroup.setTitle(tr('ui.gui.proxy_tab.response'))
+            self.ui.requestTitle.setText(tr('ui.gui.proxy_tab.request'))
+            self.ui.responseTitle.setText(tr('ui.gui.proxy_tab.response'))
 
         # setCurrentCell() auto-scrolls to keep the current cell visible, which
         # would yank the view to wherever the selected row landed. Force the
@@ -1124,8 +1081,8 @@ class ProxyTrafficTab(QWidget):
             self._loaded_completed_response_key = None
             self.ui.requestText.clear()
             self.ui.responseText.clear()
-            self.ui.requestGroup.setTitle(tr('ui.gui.proxy_tab.request'))
-            self.ui.responseGroup.setTitle(tr('ui.gui.proxy_tab.response'))
+            self.ui.requestTitle.setText(tr('ui.gui.proxy_tab.request'))
+            self.ui.responseTitle.setText(tr('ui.gui.proxy_tab.response'))
 
     def _show_entry(self, entry: _TrafficEntry) -> None:
         # Never inject any note/annotation into the box text itself - it's
@@ -1147,60 +1104,66 @@ class ProxyTrafficTab(QWidget):
         # submit/replay turns it back into valid wire bytes regardless of
         # how it's formatted here.
         if self._loaded_request_entry_id != entry['id']:
-            _set_text_preserving_scroll(self.ui.requestText, self._format_preview('request', entry))
+            _set_text_preserving_scroll(
+                self.ui.requestText, self._format_preview(Direction.REQUEST, entry)
+            )
             self._loaded_request_entry_id = entry['id']
 
         # The response box only becomes editable while actually held for the
         # response stage - same "load once, then leave it alone" idea as the
         # request box used to have, scoped to just that case now.
-        pending_response_key = (entry['id'], 'response') if pending_stage == 'response' else None
+        pending_response_key = (
+            (entry['id'], Direction.RESPONSE) if pending_stage is Direction.RESPONSE else None
+        )
         if pending_response_key != self._loaded_pending_response_key:
-            if pending_stage == 'response':
+            if pending_stage is Direction.RESPONSE:
                 _set_text_preserving_scroll(
                     self.ui.responseText,
-                    self._format_preview('response', entry),
+                    self._format_preview(Direction.RESPONSE, entry),
                 )
             self._loaded_pending_response_key = pending_response_key
 
-        if pending_stage != 'response':
+        if pending_stage is not Direction.RESPONSE:
             completed_response_key = (entry['id'], entry.get('response_raw'))
             if completed_response_key != self._loaded_completed_response_key:
                 _set_text_preserving_scroll(
                     self.ui.responseText,
-                    self._format_preview('response', entry),
+                    self._format_preview(Direction.RESPONSE, entry),
                 )
                 self._loaded_completed_response_key = completed_response_key
 
-        self.ui.responseText.setReadOnly(pending_stage != 'response')
-        self.ui.requestGroup.setTitle(
+        self.ui.responseText.setReadOnly(pending_stage is not Direction.RESPONSE)
+        self.ui.requestTitle.setText(
             tr('ui.gui.proxy_tab.request_held_editable_then_forward_drop')
-            if pending_stage == 'request'
+            if pending_stage is Direction.REQUEST
             else tr('ui.gui.proxy_tab.request')
         )
-        self.ui.responseGroup.setTitle(
+        self.ui.responseTitle.setText(
             tr('ui.gui.proxy_tab.response_held_editable_then_forward_drop')
-            if pending_stage == 'response'
+            if pending_stage is Direction.RESPONSE
             else tr('ui.gui.proxy_tab.response')
         )
 
-    def _format_preview(self, stage: Literal['request', 'response'], entry: _TrafficEntry) -> str:
+    def _format_preview(self, stage: Direction, entry: _TrafficEntry) -> str:
         if self._proxy_master is None:
             return ''
+        inspector = self._proxy_master.inspector
         text = (
-            self._proxy_master.format_env_proxy_request_preview(entry)
-            if stage == 'request'
-            else self._proxy_master.format_env_proxy_response_preview(entry)
+            inspector.request_preview(entry)
+            if stage is Direction.REQUEST
+            else inspector.response_preview(entry)
         )
-        if not text and entry.get('method') == 'CONNECT':
+        if not text and entry.get('method') == HTTPMethod.CONNECT:
             return tr('proxy.tunnel_note')
         return text
 
-    def _resolve_action(self, action: str, all_rows: bool) -> None:
+    def _resolve_action(self, action: InterceptAction, all_rows: bool) -> None:
         if self._proxy_master is None:
             return
+        inspector = self._proxy_master.inspector
         if all_rows:
-            for entry_id, stage in self._proxy_master.get_env_proxy_pending_intercepts():
-                self._proxy_master.submit_env_proxy_pending(entry_id, stage, action, None)
+            for entry_id, stage in inspector.held():
+                inspector.submit(entry_id, stage, action, None)
         else:
             entry = (
                 self._entries_by_id.get(self._displayed_entry_id)
@@ -1210,10 +1173,10 @@ class ProxyTrafficTab(QWidget):
             stage = entry.get('pending_stage') if entry is not None else None
             if entry is None or not stage:
                 return
-            text_widget = self.ui.requestText if stage == 'request' else self.ui.responseText
-            self._proxy_master.submit_env_proxy_pending(
-                entry['id'], stage, action, text_widget.toPlainText()
+            text_widget = (
+                self.ui.requestText if stage is Direction.REQUEST else self.ui.responseText
             )
+            inspector.submit(entry['id'], stage, action, text_widget.toPlainText())
         self._refresh_traffic()
 
     def _make_shortcut(self, key: str, handler: _ShortcutHandler) -> QShortcut:
@@ -1301,9 +1264,8 @@ class ProxyTrafficTab(QWidget):
     def _on_preserve_toggled(self, checked: bool) -> None:
         """Unlike enableCheckBox, this setting DOES persist across launches."""
         self._preserve_enabled = checked
-        if self._config is not None:
-            self._config.settings['proxy_traffic_preserve'] = checked
-            self._config.save()
+        if self._settings is not None:
+            self._settings.proxy_traffic_preserve = checked
         if checked:
             self._maybe_save_preserved_traffic(force=True)
         else:
@@ -1350,10 +1312,8 @@ class ProxyTrafficTab(QWidget):
                     item.setBackground(brush)
 
     def _clear_traffic(self) -> None:
-        if self._proxy_master is not None and hasattr(
-            self._proxy_master, 'clear_env_proxy_traffic'
-        ):
-            self._proxy_master.clear_env_proxy_traffic()
+        if self._proxy_master is not None:
+            self._proxy_master.inspector.clear()
         self._preserved_traffic = []
         self._last_saved_preserve_fingerprint = None
         if self._preserve_enabled:
@@ -1361,15 +1321,9 @@ class ProxyTrafficTab(QWidget):
         self._traffic = []
         self._render_table()
 
-    def _clear_roblox_cache(self) -> None:
-        from . import delete_cache
-
-        window = delete_cache.DeleteCacheWindow()
-        window.show()
-
     def _show_rules_dialog(self) -> None:
         if self._rules_dialog is None:
-            self._rules_dialog = AutoReplaceRulesDialog(self._proxy_master, self._config, self)
+            self._rules_dialog = AutoReplaceRulesDialog(self._proxy_master, self._layout, self)
         self._rules_dialog.show()
         self._rules_dialog.raise_()
         self._rules_dialog.activateWindow()

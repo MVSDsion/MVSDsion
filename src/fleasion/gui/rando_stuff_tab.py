@@ -12,14 +12,11 @@ import time
 import uuid
 from ctypes import wintypes
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypedDict, cast, override
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast, override
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
-import requests as _requests
-from defusedxml import ElementTree as DefusedElementTree
-from defusedxml.common import DefusedXmlException
+from libfleasion.animation import Rig
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -40,34 +37,43 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+lazy import requests as _requests
 
+from fleasion.gui.page_margins import PageMargins
 from fleasion.localization import tr, tr_count
-from fleasion.utils import get_icon_path, windows as _platform_windows
-from fleasion.utils.json_types import require_object_dict
+from fleasion.utils import desktop as _platform_windows
+from fleasion.utils.formats.json_types import require_object_dict
+from fleasion.utils.linux.client_keys import LinuxClientKey
 from fleasion.utils.logging import log_buffer
 from fleasion.utils.paths import CONFIG_DIR
 from fleasion.utils.plural import format_count
-from fleasion.utils.roblox_auth import (
+from fleasion.utils.roblox.auth import (
     ROBLOX_COOKIES_PATH,
     LinuxAuthWriteError,
     discover_browser_roblosecurity,
     get_roblosecurity,
     set_roblosecurity,
 )
-from fleasion.utils.secure_tokens import decrypt_token, encrypt_token
-from fleasion.widgets.spacing import PANEL_MARGINS, PANEL_PADDING
+from fleasion.utils.roblox.client_ticket import get_auth_ticket as _request_client_auth_ticket
+from fleasion.utils.security.secure_tokens import decrypt_token, encrypt_token
+from fleasion.widgets.spacing import PANEL_PADDING, panel_page_margins
 from fleasion.widgets.tab_footer import TabFooter
+from fleasion.widgets.text import style_text
+lazy from fleasion.gui.delete_cache import ClearCacheButton
+lazy from fleasion.utils.linux import desktop as platform_linux
+lazy from libfleasion import animation
 
-from .modifications_tab import CollapsibleSection
+from .collapsible_section import CollapsibleSection
 from .proxy_gate import ProxyGate
 from .theme import ThemeManager
+lazy from . import macos_rosemary_launch
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Sequence
 
-    from fleasion.config.manager import ConfigManager
+    from fleasion.config.app_config import AppConfig
+    from fleasion.proxy.flow import ProxyFlow
     from fleasion.proxy.master import ProxyMaster
-    from fleasion.proxy.server import ProxyFlow
 
 
 class Account(TypedDict):
@@ -199,24 +205,8 @@ def _run_proxy_action(
 
 
 def get_auth_ticket(cookie: str) -> str | None:
-    """Fetch a Roblox authentication ticket using the user's cookie."""
-    url = 'https://auth.roblox.com/v1/authentication-ticket'
-    headers = {
-        'Cookie': f'.ROBLOSECURITY={cookie}',
-        'Referer': 'https://www.roblox.com',
-        'Content-Type': 'application/json',
-    }
-    try:
-        # First request — Roblox returns 403 with X-CSRF-TOKEN on POST endpoints
-        resp = _requests.post(url, headers=headers, json={}, timeout=10)
-        if resp.status_code == 403 and 'x-csrf-token' in resp.headers:
-            headers['X-CSRF-TOKEN'] = resp.headers['x-csrf-token']
-            resp = _requests.post(url, headers=headers, json={}, timeout=10)
-        if resp.status_code == 200:
-            return resp.headers.get('rbx-authentication-ticket')
-    except _requests.RequestException:
-        pass
-    return None
+    """Obtain an authenticated Roblox Player launch ticket."""
+    return _request_client_auth_ticket(cookie)
 
 
 def refresh_authenticated_launch_uri(uri: str, cookie: str) -> str:
@@ -479,9 +469,7 @@ def _linux_client_display_name() -> str:
     if not IS_LINUX:
         return tr('rando.linux_roblox_client')
     try:
-        from fleasion.utils.platform_linux import selected_linux_client_display_name as display_name
-
-        return display_name()
+        return platform_linux.selected_linux_client_display_name()
     except ImportError, KeyError, OSError, RuntimeError:
         return tr('rando.linux_roblox_client')
 
@@ -490,9 +478,16 @@ def _is_rosemary_client() -> bool:
     """Identify native macOS Player launches hosted by Rosemary on Linux."""
     if not IS_LINUX:
         return False
-    from fleasion.utils.platform_linux import selected_linux_client_key
 
-    return selected_linux_client_key() == 'rosemary'
+    return platform_linux.selected_linux_client_key() == LinuxClientKey.ROSEMARY
+
+
+def _recently_selected_rosemary_client() -> bool:
+    """Like _is_rosemary_client, but may reuse a selection resolved moments ago."""
+    if not IS_LINUX:
+        return False
+
+    return platform_linux.recent_selected_linux_client_key() == LinuxClientKey.ROSEMARY
 
 
 def _build_roblox_player_uri(
@@ -621,9 +616,7 @@ def _get_user_presence_type(user_id: int, cookie: str) -> int | None:
 def _launch_follow_user_uri(uri: str) -> bool:
     """Use the selected platform's Roblox launcher for an authenticated follow."""
     if IS_LINUX:
-        from fleasion.utils.platform_linux import launch_as_standard_user as linux_launch
-
-        return linux_launch(uri)
+        return platform_linux.launch_as_standard_user(uri)
     if IS_MACOS:
         log_buffer.log('accounts', 'Roblox URI dispatch is disabled on managed macOS')
         return False
@@ -836,13 +829,13 @@ class RandoStuffTab(QWidget):
     def __init__(
         self,
         parent: QWidget | None = None,
-        config_manager: ConfigManager | None = None,
+        app_config: AppConfig | None = None,
         proxy_master: ProxyMaster | None = None,
         *,
         defer_setup: bool = False,
     ) -> None:
         super().__init__(parent)
-        self._config = config_manager
+        self._config = app_config
         self._proxy_master = proxy_master
         self._qt_destroyed = False
         self.destroyed.connect(self._on_qt_destroyed)
@@ -854,11 +847,11 @@ class RandoStuffTab(QWidget):
         self._doing_rejoin = False
         self._awaiting_rejoin_response = False
         self._active_rejoin_attempt_id: object | None = None  # gameJoinAttemptId being redirected
-        loaded_subplace_blacklist = []
+        loaded_subplace_blacklist: Sequence[str] = []
         loaded_subplace_mode = 'block'
         if self._config is not None:
-            loaded_subplace_blacklist = getattr(self._config, 'subplace_blacklist', [])
-            loaded_subplace_mode = getattr(self._config, 'subplace_blacklist_mode', 'block')
+            loaded_subplace_blacklist = self._config.settings.subplace_blacklist
+            loaded_subplace_mode = self._config.settings.subplace_blacklist_mode
         self._subplace_blacklisted_ids: set[str] = set(
             self._parse_numeric_id_list(','.join(str(x) for x in loaded_subplace_blacklist))
         )
@@ -890,7 +883,7 @@ class RandoStuffTab(QWidget):
         yield from self._build_ui()
         self._push_username_spoofer_runtime_state()
         if self._config is not None:
-            enabled = bool(self._config.multi_instance_launching) and IS_WINDOWS
+            enabled = bool(self._config.settings.multi_instance_launching) and IS_WINDOWS
             _set_signals_blocked(self._multi_chk, blocked=True)
             self._multi_chk.setChecked(enabled)
             _set_signals_blocked(self._multi_chk, blocked=False)
@@ -1035,13 +1028,13 @@ class RandoStuffTab(QWidget):
                 f'Blocked join request to blacklisted subplace ID: {place_id}',
             )
 
-    def _set_subplace_block_mode(self, mode: str, checked: bool) -> None:
+    def _set_subplace_block_mode(self, mode: Literal['block', 'stall'], checked: bool) -> None:
         if not checked:
             return
         with self._lock:
             self._subplace_block_mode = mode
         if self._config is not None:
-            self._config.subplace_blacklist_mode = mode
+            self._config.settings.subplace_blacklist_mode = mode
         if mode == 'stall':
             log_buffer.log('subplace', 'Subplace blacklist mode: Infinitely Stall Subplace')
         else:
@@ -1073,9 +1066,7 @@ class RandoStuffTab(QWidget):
         state = self._default_username_spoofer_state()
         if self._config is None:
             return state
-        saved = getattr(self._config, 'username_spoofer', {})
-        if isinstance(saved, dict):
-            state.update(cast('dict[str, object]', saved))
+        state.update(self._config.settings.username_spoofer.model_dump())
         if not state.get('save_settings', False):
             return self._default_username_spoofer_state()
         return state
@@ -1107,7 +1098,10 @@ class RandoStuffTab(QWidget):
 
     def _persist_username_spoofer_state(self, state: UsernameSpooferState) -> None:
         if self._config is not None:
-            self._config.username_spoofer = state
+            # Keeps any choices a newer build added
+            self._config.settings.username_spoofer = self._config.settings.username_spoofer.replace(
+                **state
+            )
 
     def _push_username_spoofer_runtime_state(self) -> None:
         spoofer = getattr(self._proxy_master, 'username_spoofer', None)
@@ -1163,7 +1157,7 @@ class RandoStuffTab(QWidget):
         container.setObjectName('_FleasionMiscContainer')
         self._misc_container = container
         root = QVBoxLayout(container)
-        root.setContentsMargins(*PANEL_MARGINS)
+        PageMargins(root, panel_page_margins)
         root.setSpacing(PANEL_PADDING)
         scroll.setWidget(container)
         outer.addWidget(scroll)
@@ -1271,7 +1265,7 @@ class RandoStuffTab(QWidget):
         account_details_layout.setSpacing(6)
 
         self._selected_label = QLabel(tr('ui.gui.rando_stuff_tab.selected_none'))
-        self._selected_label.setStyleSheet('color: palette(placeholder-text); font-size: 9pt;')
+        style_text(self._selected_label, tone='muted', point_size=9)
         account_details_layout.addWidget(self._selected_label)
 
         self._private_server_input = QLineEdit()
@@ -1314,7 +1308,7 @@ class RandoStuffTab(QWidget):
         self._launch_acct_btn.clicked.connect(self._on_launch_account)
         switch_label = (
             tr('ui.gui.rando_stuff_tab.select_for_launches')
-            if IS_MACOS or _is_rosemary_client()
+            if IS_MACOS or _recently_selected_rosemary_client()
             else tr('ui.gui.rando_stuff_tab.switch_to_selected')
         )
         self._switch_acct_btn = QPushButton(switch_label)
@@ -1443,10 +1437,10 @@ class RandoStuffTab(QWidget):
         conv_row = QHBoxLayout()
         self._ac_to_r15_btn = QPushButton(tr('ui.gui.rando_stuff_tab.convert_r6_r15'))
         self._ac_to_r15_btn.setEnabled(False)
-        self._ac_to_r15_btn.clicked.connect(lambda: self._ac_convert('R15'))
+        self._ac_to_r15_btn.clicked.connect(lambda: self._ac_convert(Rig.R15))
         self._ac_to_r6_btn = QPushButton(tr('ui.gui.rando_stuff_tab.convert_r15_r6'))
         self._ac_to_r6_btn.setEnabled(False)
-        self._ac_to_r6_btn.clicked.connect(lambda: self._ac_convert('R6'))
+        self._ac_to_r6_btn.clicked.connect(lambda: self._ac_convert(Rig.R6))
         conv_row.addWidget(self._ac_to_r15_btn)
         conv_row.addWidget(self._ac_to_r6_btn)
         conv_row.addStretch()
@@ -1510,9 +1504,7 @@ class RandoStuffTab(QWidget):
         footer_widget = TabFooter()
         footer_layout = footer_widget.content_layout
         footer_layout.addStretch()
-        clear_cache_btn = QPushButton(tr('ui.gui.rando_stuff_tab.clear_cache'))
-        clear_cache_btn.clicked.connect(self._clear_roblox_cache)
-        footer_layout.addWidget(clear_cache_btn)
+        footer_layout.addWidget(ClearCacheButton())
 
         outer.addWidget(footer_widget)
 
@@ -1562,12 +1554,6 @@ class RandoStuffTab(QWidget):
             if gate is not None:
                 gate.set_proxy_enabled(enabled)
 
-    def _clear_roblox_cache(self) -> None:
-        from fleasion.gui.delete_cache import DeleteCacheWindow
-
-        window = DeleteCacheWindow()
-        window.show()
-
     # Rejoin
 
     def _on_reserved_fields_changed(self, *_: object) -> None:
@@ -1592,9 +1578,9 @@ class RandoStuffTab(QWidget):
             self._doing_rejoin = True
         log_buffer.log('randostuff', f'Rejoin triggered - placeId={place_id}')
         if IS_MACOS:
-            from .macos_rosemary_launch import launch_from_feature
-
-            if not launch_from_feature(self, f'roblox://experiences/start?placeId={place_id}'):
+            if not macos_rosemary_launch.launch_from_feature(
+                self, f'roblox://experiences/start?placeId={place_id}'
+            ):
                 with self._lock:
                     self._doing_rejoin = False
             return
@@ -1633,17 +1619,15 @@ class RandoStuffTab(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle(tr('ui.gui.rando_stuff_tab.blacklist_subplace'))
         dialog.resize(400, 350)
-        if icon_path := get_icon_path():
-            dialog.setWindowIcon(QIcon(str(icon_path)))
 
         layout = QVBoxLayout()
 
         title = QLabel(tr('ui.gui.rando_stuff_tab.blacklisted_subplace_ids'))
-        title.setStyleSheet('font-weight: bold;')
+        style_text(title, bold=True)
         layout.addWidget(title)
 
         hint = QLabel(tr('ui.gui.rando_stuff_tab.enter_subplace_ids_separated_by_commas_spaces'))
-        hint.setStyleSheet('color: gray; font-size: 9pt;')
+        style_text(hint, tone='muted', point_size=9)
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
@@ -1662,7 +1646,7 @@ class RandoStuffTab(QWidget):
         search_layout.addWidget(search_edit)
         search_layout.addStretch()
         status_label = QLabel('')
-        status_label.setStyleSheet('color: #888; font-size: 9pt;')
+        style_text(status_label, tone='muted', point_size=9)
         search_layout.addWidget(status_label)
         apply_btn = QPushButton(tr('ui.gui.rando_stuff_tab.apply_blacklist'))
         search_layout.addWidget(apply_btn)
@@ -1689,7 +1673,7 @@ class RandoStuffTab(QWidget):
                 status_label.setText('')
             else:
                 status_label.setText(tr('ui.gui.rando_stuff_tab.id_value_not_found', value0=query))
-                status_label.setStyleSheet('color: #cc5555; font-size: 9pt;')
+                style_text(status_label, tone='error', point_size=9)
 
         search_edit.returnPressed.connect(_search_id)
         search_edit.textChanged.connect(lambda: status_label.setText(''))
@@ -1698,7 +1682,7 @@ class RandoStuffTab(QWidget):
             ids = self._parse_numeric_id_list(text_edit.toPlainText().strip())
             self._subplace_blacklisted_ids = set(ids)
             if self._config is not None:
-                self._config.subplace_blacklist = ids
+                self._config.settings.subplace_blacklist = ids
             count = len(self._subplace_blacklisted_ids)
             status_label.setText(
                 tr(
@@ -1706,7 +1690,7 @@ class RandoStuffTab(QWidget):
                     value0=tr_count(count, 'count.id.one', 'count.id.other'),
                 )
             )
-            status_label.setStyleSheet('color: #55cc55; font-size: 9pt;')
+            style_text(status_label, tone='success', point_size=9)
             if self._subplace_blacklisted_ids:
                 ordered = ', '.join(
                     sorted(
@@ -1733,11 +1717,11 @@ class RandoStuffTab(QWidget):
             self._multi_chk.setChecked(False)
             _set_signals_blocked(self._multi_chk, blocked=False)
             if persist and self._config is not None:
-                self._config.multi_instance_launching = False
+                self._config.settings.multi_instance_launching = False
             log_buffer.log('multiinstance', 'Multi-instance launching is only available on Windows')
             return
         if persist and self._config is not None:
-            self._config.multi_instance_launching = checked
+            self._config.settings.multi_instance_launching = checked
         if checked:
             self._multi_stop.clear()
             self._multi_thread = threading.Thread(target=self._multi_instance_loop, daemon=True)
@@ -2463,14 +2447,16 @@ class RandoStuffTab(QWidget):
     ) -> bool:
         """Dispatch the selected account ticket without changing the me mapping."""
         if IS_MACOS:
-            from .macos_rosemary_launch import launch_from_feature
-
             refresh = (
                 (lambda: refresh_authenticated_launch_uri(uri, retry_cookie))
                 if retry_cookie is not None
                 else None
             )
-            return self._on_main(lambda: launch_from_feature(self, uri, refresh_launch_uri=refresh))
+            return self._on_main(
+                lambda: macos_rosemary_launch.launch_from_feature(
+                    self, uri, refresh_launch_uri=refresh
+                )
+            )
         dispatch = launcher or launch_as_standard_user
         return dispatch(uri)
 
@@ -2741,91 +2727,21 @@ class RandoStuffTab(QWidget):
             return
         p = Path(path)
         try:
-            data = p.read_bytes()
+            rig = animation.detect_rig(p)
         except OSError as exc:
             self._ac_status_lbl.setText(tr('ui.gui.rando_stuff_tab.read_error_value', value0=exc))
             return
-
-        # Detect rig from original bytes (binary parser handles .bin/.rbxm natively)
-        try:
-            from fleasion.utils.anim_converter import detect_rig
-
-            rig = detect_rig(data)
-        except ImportError, KeyError, RuntimeError, TypeError, ValueError:
-            rig = tr('rando.rig.unknown')
-
-        # Auto-convert binary .rbxm -> .rbxmx so _ac_convert has XML to work with
-        if p.suffix.lower() == '.rbxm':
-            try:
-                from fleasion.utils.anim_converter import rbxm_to_rbxmx
-
-                data = rbxm_to_rbxmx(data)
-                self._ac_status_lbl.setText(tr('ui.gui.rando_stuff_tab.auto_converted_rbxm_rbxmx'))
-            except (ImportError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-                self._ac_status_lbl.setText(
-                    tr('ui.gui.rando_stuff_tab.rbxm_conversion_failed_value', value0=exc)
-                )
-                return
-        else:
-            self._ac_status_lbl.setText('')
-
-        self._ac_xml_bytes = data
         self._ac_source_path = p
 
-        self._ac_rig_lbl.setText(tr('ui.gui.rando_stuff_tab.detected_rig_value', value0=rig))
+        self._ac_status_lbl.setText('')
+        rig_label = tr('rando.rig.unknown') if rig == Rig.UNKNOWN else rig
+        self._ac_rig_lbl.setText(tr('ui.gui.rando_stuff_tab.detected_rig_value', value0=rig_label))
         self._ac_file_lbl.setText(p.name)
-        self._ac_to_r6_btn.setEnabled(rig == 'R15')
-        self._ac_to_r15_btn.setEnabled(rig == 'R6')
+        self._ac_to_r6_btn.setEnabled(rig == Rig.R15)
+        self._ac_to_r15_btn.setEnabled(rig == Rig.R6)
 
-    def _convert_loaded_animation(self, target: str) -> None:
-        from fleasion.utils.r15_to_r6 import (
-            convert_keyframe_r6_to_r15,
-            convert_keyframe_r15_to_r6,
-            sanitize_xml,
-        )
-        from fleasion.utils.rig_data import (
-            R6_JOINTS,
-            R6_PARTS,
-            R15_JOINTS,
-            R15_PARTS,
-        )
-
-        xml_bytes = self._ac_xml_bytes
-        if b'CurveAnimation' in xml_bytes:
-            from fleasion.utils.anim_converter import curve_anim_to_keyframe
-
-            xml_bytes = curve_anim_to_keyframe(xml_bytes)
-
-        root = DefusedElementTree.fromstring(sanitize_xml(xml_bytes))
-        ks = root.find("Item[@class='KeyframeSequence']")
-        if ks is None:
-            self._ac_status_lbl.setText(tr('ui.gui.rando_stuff_tab.no_keyframesequence_found'))
-            return
-        keyframes = ks.findall("Item[@class='Keyframe']")
-        if not keyframes:
-            self._ac_status_lbl.setText(tr('ui.gui.rando_stuff_tab.no_keyframes_found'))
-            return
-
-        if target == 'R6':
-            for keyframe in keyframes:
-                convert_keyframe_r15_to_r6(
-                    keyframe,
-                    R6_PARTS,
-                    R6_JOINTS,
-                    R15_PARTS,
-                    R15_JOINTS,
-                )
-        else:
-            for keyframe in keyframes:
-                convert_keyframe_r6_to_r15(
-                    keyframe,
-                    R6_PARTS,
-                    R6_JOINTS,
-                    R15_PARTS,
-                    R15_JOINTS,
-                )
-
-        suffix = '_r6' if target == 'R6' else '_r15'
+    def _convert_loaded_animation(self, target: Rig) -> None:
+        suffix = '_r6' if target == Rig.R6 else '_r15'
         default_name = self._ac_source_path.stem + suffix + '.rbxmx'
         default_dir = str(self._ac_source_path.parent)
         out_str, _ = QFileDialog.getSaveFileName(
@@ -2838,28 +2754,17 @@ class RandoStuffTab(QWidget):
             self._ac_status_lbl.setText(tr('ui.gui.rando_stuff_tab.cancelled'))
             return
         out_path = Path(out_str)
-        out_path.write_bytes(
-            DefusedElementTree.tostring(root, encoding='utf-8', xml_declaration=True)
-        )
+        animation.convert_rig(self._ac_source_path, target, out=out_path)
         self._ac_status_lbl.setText(tr('ui.gui.rando_stuff_tab.saved_value', value0=out_path.name))
 
-    def _ac_convert(self, target: str) -> None:
-        if not hasattr(self, '_ac_xml_bytes'):
+    def _ac_convert(self, target: Rig) -> None:
+        if not hasattr(self, '_ac_source_path'):
             self._ac_status_lbl.setText(tr('ui.gui.rando_stuff_tab.no_file_loaded_2'))
             return
 
         try:
             self._convert_loaded_animation(target)
-        except (
-            DefusedXmlException,
-            DefusedElementTree.ParseError,
-            ImportError,
-            KeyError,
-            OSError,
-            RuntimeError,
-            TypeError,
-            ValueError,
-        ) as exc:
+        except (animation.AnimationError, OSError) as exc:
             self._ac_status_lbl.setText(tr('ui.gui.rando_stuff_tab.error_value', value0=exc))
 
     # Proxy interceptor hooks

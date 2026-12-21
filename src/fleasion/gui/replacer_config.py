@@ -54,7 +54,6 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
-    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -64,7 +63,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QStyle,
     QStyledItemDelegate,
@@ -76,26 +74,31 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
-    QWidgetAction,
 )
 
 from fleasion.appearance import ACCENT_KEYS, COLOR_MODES, STYLES
-from fleasion.cache.cache_viewer import CacheViewerTab
-from fleasion.config.manager import (
-    local_replacement_path_for_storage,
-    resolve_local_replacement_path,
-)
+from fleasion.config.profiles import ConfigProfiles
+from fleasion.config.replacement_filters import ReplacementFilter, describe as describe_filters
 from fleasion.config.rules import is_group_rule, is_profile_rule, is_rule_entry as _is_rule_entry
+from fleasion.config.types import ProxyMode
 from fleasion.gui.appearance_controls import choice_label
+from fleasion.gui.cache_viewer.tab import CacheViewerTab
+from fleasion.gui.page_margins import PageMargins
 from fleasion.localization import tr, tr_count
-from fleasion.utils import format_count, get_icon_path, log_buffer, macos_rosemary_gate, open_folder
-from fleasion.utils.gui_work import GuiWork
-from fleasion.utils.http import http_head_status
-from fleasion.utils.json_types import as_object_list, require_json_value
-from fleasion.utils.replacement_filters import ReplacementFilter, describe as describe_filters
+from fleasion.utils import format_count, log_buffer, open_folder
+from fleasion.utils.formats.json_types import as_object_list, require_json_value
+from fleasion.utils.macos.rosemary import gate as macos_rosemary_gate
+from fleasion.utils.net.http import http_head_status
+from fleasion.utils.qt.gui_work import GuiWork
+from fleasion.utils.roblox.asset_types import AssetType
+from fleasion.widgets.dialog_defaults import mark_main_window
 from fleasion.widgets.menu_items import draw_menu_item
+from fleasion.widgets.scrolling_menu import ScrollingMenu
 from fleasion.widgets.spacing import GAP, page_content_margins
+from fleasion.widgets.style import LayoutStyle
 from fleasion.widgets.tab_footer import TabFooter
+from fleasion.widgets.text import style_text
+lazy from fleasion.widgets import type_filter_popup
 
 from . import command_palette, glass
 from .command_palette import Command
@@ -108,6 +111,8 @@ from .rando_stuff_tab import RandoStuffTab
 from .settings_tab import SettingsTab
 from .subplace_joiner_tab import SubplaceJoinerTab
 from .theme import ThemeManager
+lazy from . import delete_cache, prejsons_dialog
+lazy from .macos_rosemary_launch import ManagedRobloxLaunch
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
@@ -116,7 +121,7 @@ if TYPE_CHECKING:
 
     from fleasion.app.roblox_monitor import RobloxExitMonitor
     from fleasion.app.tray import SystemTray
-    from fleasion.config.manager import ConfigManager
+    from fleasion.config.app_config import AppConfig
     from fleasion.config.types import (
         GroupRule as _GroupRule,
         ProfileRule as _ProfileRule,
@@ -253,10 +258,6 @@ def _required_entry(value: _RuleEntry | None) -> _RuleEntry:
     return value
 
 
-def _optional_widget(value: QWidget) -> QWidget | None:
-    return value
-
-
 def _children_if_present(entry: object) -> _RuleList:
     children = as_object_list(entry.get('children')) if is_group_rule(entry) else None
     return children if children is not None else []
@@ -285,7 +286,6 @@ _GROUP_FOLDER_ICON_GAP_PX = 4
 _GROUP_GUIDE_GUTTER_PX = 2
 _GROUP_GUIDE_STEP_PX = 15
 _CONFIG_MENU_ROW_HEIGHT_PX = 28
-_CONFIG_MENU_SCREEN_MARGIN_PX = 12
 _CONFIG_MENU_OPEN_RELEASE_GRACE_SEC = 0.25
 _CONFIG_MENU_BUTTON_POPUP_EXTRA_WIDTH_PX = 24
 _ID_SPLIT_RE = re.compile(r'[,\s;]+')
@@ -458,7 +458,7 @@ class _ProfileNameDelegate(QStyledItemDelegate):
                 QPalette.ColorGroup.Active
                 if item_option.state & QStyle.StateFlag.State_Enabled
                 else QPalette.ColorGroup.Disabled,
-                QPalette.ColorRole.HighlightedText
+                LayoutStyle.selected_text_role()
                 if item_option.state & QStyle.StateFlag.State_Selected
                 else QPalette.ColorRole.Text,
             )
@@ -469,7 +469,7 @@ class _ProfileNameDelegate(QStyledItemDelegate):
     @staticmethod
     def _draw_folder_icon(painter: QPainter, rect: QRect, option: QStyleOptionViewItem) -> None:
         color = option.palette.color(
-            QPalette.ColorRole.HighlightedText
+            LayoutStyle.selected_text_role()
             if option.state & QStyle.StateFlag.State_Selected
             else QPalette.ColorRole.Text
         )
@@ -637,7 +637,7 @@ class _ConfigMenuRow(QWidget):
     @override
     def paintEvent(self, _event: QPaintEvent) -> None:
         painter = QPainter(self)
-        draw_menu_item(painter, self._style_option(), self, rounded=glass.theme.active)
+        draw_menu_item(painter, self._style_option(), self)
 
     @override
     def enterEvent(self, event: QEnterEvent) -> None:
@@ -681,7 +681,7 @@ class _ConfigMenuRow(QWidget):
             self.activated.emit(self._name)
 
 
-class _ScrollableConfigMenu(QMenu):
+class _ScrollableConfigMenu(ScrollingMenu):
     """Config picker popup that scrolls when the config list exceeds the screen."""
 
     item_selected = Signal(str)
@@ -691,23 +691,12 @@ class _ScrollableConfigMenu(QMenu):
         super().__init__(parent)
         self.setObjectName('ConfigMenuPopup')
         self._checkable = checkable
-        self._minimum_width = 0
-        self._natural_content_size = QSize(0, 0)
         self._opening_release_deadline = 0.0
         self.item_widgets: dict[str, QWidget] = {}
 
-        self.scroll_area = QScrollArea()
         self.scroll_area.setObjectName('ConfigMenuScrollArea')
-        self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.scroll_area.installEventFilter(self)
         self.scroll_area.viewport().installEventFilter(self)
-
-        self._content_action = QWidgetAction(self)
-        self._content_action.setDefaultWidget(self.scroll_area)
-        self.addAction(self._content_action)
         self.aboutToShow.connect(self._guard_opening_mouse_release)
 
     def _sync_popup_surface(self) -> None:
@@ -726,31 +715,8 @@ class _ScrollableConfigMenu(QMenu):
         if self.styleSheet() != stylesheet:
             self.setStyleSheet(stylesheet)
 
-    def _popup_insets(self) -> tuple[int, int]:
-        style = self.style()
-        panel = style.pixelMetric(QStyle.PixelMetric.PM_MenuPanelWidth, None, self)
-        horizontal = style.pixelMetric(QStyle.PixelMetric.PM_MenuHMargin, None, self)
-        vertical = style.pixelMetric(QStyle.PixelMetric.PM_MenuVMargin, None, self)
-        return panel + horizontal, panel + vertical
-
-    @override
-    def sizeHint(self) -> QSize:
-        """Include menu framing without losing the constrained scroll area size."""
-        if self._natural_content_size.isValid() and self.scroll_area.size().isValid():
-            horizontal, vertical = self._popup_insets()
-            return QSize(
-                self.scroll_area.width() + 2 * horizontal,
-                self.scroll_area.height() + 2 * vertical,
-            )
-        return super().sizeHint()
-
     def set_entries(self, entries: list[_ConfigMenuEntry], *, minimum_width: int = 0) -> None:
         """Replace the displayed config rows."""
-        old_container = _optional_widget(self.scroll_area.takeWidget())
-        if old_container is not None:
-            old_container.deleteLater()
-
-        self._minimum_width = max(0, minimum_width)
         self.item_widgets.clear()
 
         container = QWidget()
@@ -777,81 +743,14 @@ class _ScrollableConfigMenu(QMenu):
 
         if not entries:
             row = QLabel(tr('ui.gui.replacer_config.no_configs'))
-            row.setStyleSheet('padding: 5px 8px; color: palette(placeholder-text);')
+            style_text(row, tone='muted')
+            row.setContentsMargins(8, 5, 8, 5)
             row.setFixedHeight(_CONFIG_MENU_ROW_HEIGHT_PX)
             row.installEventFilter(self)
             layout.addWidget(row)
 
-        self.scroll_area.setWidget(container)
-        container.adjustSize()
-        self._natural_content_size = container.sizeHint()
         self._sync_popup_surface()
-        self._set_popup_content_size(self._natural_content_size.height())
-        self._reset_action_geometry()
-
-    def constrain_to_button(self, button: QPushButton | None) -> None:
-        """Bound the popup to the screen containing the owning button."""
-        if button is None:
-            return
-        anchor = button.mapToGlobal(button.rect().bottomLeft())
-        screen = _optional_screen(button.screen())
-        if screen is None:
-            screen = _screen_at(anchor)
-        if screen is None:
-            return
-        self.constrain_to_available_geometry(screen.availableGeometry(), anchor.y())
-
-    def constrain_to_available_geometry(
-        self, available_geometry: QRect | None, anchor_y: int | None = None
-    ) -> None:
-        """Limit height to visible screen space; the scroll bar appears as needed."""
-        if available_geometry is None:
-            return
-
-        if anchor_y is None:
-            available_height = available_geometry.height()
-        else:
-            space_below = available_geometry.bottom() - anchor_y
-            space_above = anchor_y - available_geometry.top()
-            available_height = max(space_below, space_above)
-
-        horizontal, vertical = self._popup_insets()
-        max_height = max(1, available_height - _CONFIG_MENU_SCREEN_MARGIN_PX - 2 * vertical)
-        max_width = max(
-            1, available_geometry.width() - _CONFIG_MENU_SCREEN_MARGIN_PX - 2 * horizontal
-        )
-        self._set_popup_content_size(max_height, max_width=max_width)
-        self._reset_action_geometry()
-
-    def _set_popup_content_size(self, max_height: int, *, max_width: int | None = None) -> None:
-        natural = self._natural_content_size
-        if natural.height() <= 0:
-            return
-
-        height = min(natural.height(), max(1, max_height))
-        scrollbar_width = self.scroll_area.verticalScrollBar().sizeHint().width()
-        needs_scrollbar = natural.height() > height
-        width = max(natural.width(), self._minimum_width)
-        if needs_scrollbar:
-            width += scrollbar_width
-        if max_width is not None:
-            width = min(width, max_width)
-
-        viewport_width = max(1, width - (scrollbar_width if needs_scrollbar else 0))
-        widget = self.scroll_area.widget()
-        if widget is not None:
-            widget.setMinimumWidth(viewport_width)
-            widget.setFixedWidth(viewport_width)
-        self.scroll_area.setFixedSize(max(1, width), height)
-        self.scroll_area.updateGeometry()
-        self.updateGeometry()
-
-    def _reset_action_geometry(self) -> None:
-        """Invalidate QMenu/QWidgetAction cached geometry after row count changes."""
-        self.adjustSize()
-        self.resize(self.sizeHint())
-        self.updateGeometry()
-        self.update()
+        self.set_content(container, minimum_width=minimum_width)
 
     def _select_item(self, name: str) -> None:
         self.item_selected.emit(name)
@@ -884,12 +783,7 @@ class _ScrollableConfigMenu(QMenu):
 
     @override
     def mouseReleaseEvent(self, event: QMouseEvent | None) -> None:
-        if event is None:
-            return
-        if self.should_ignore_opening_release():
-            return
-        action = self.actionAt(event.pos())
-        if isinstance(action, QWidgetAction) and action.defaultWidget() == self.scroll_area:
+        if event is None or self.should_ignore_opening_release():
             return
         super().mouseReleaseEvent(event)
 
@@ -901,7 +795,7 @@ class ReplacerConfigWindow(QDialog):
 
     def __init__(  # ruff: ignore[too-many-positional-arguments]
         self,
-        config_manager: ConfigManager,
+        app_config: AppConfig,
         proxy_master: ProxyMaster | None = None,
         mod_manager: ModificationManager | None = None,
         roblox_monitor: RobloxExitMonitor | None = None,
@@ -910,7 +804,12 @@ class ReplacerConfigWindow(QDialog):
     ) -> None:
         super().__init__()
         self.setAutoFillBackground(True)
-        self.config_manager = config_manager
+
+        # A dialog only for Qt's convenience; no button is the default Enter presses
+        mark_main_window(self)
+
+        self.app_config = app_config
+        self.profiles = app_config.profiles
         self._replacer_column_widths = self._load_replacer_column_widths()
         self.proxy_master = proxy_master
         self._mod_manager = mod_manager
@@ -920,6 +819,7 @@ class ReplacerConfigWindow(QDialog):
         self.undo_manager = UndoManager()
         self.undo_manager.save_state(self._replacement_rules, copy_state=False)
         self.config_enabled_vars: dict[str, QWidget] = {}
+        self._asset_types_popup: type_filter_popup.CategoryFilterPopup | None = None
         self._asset_types_popup_last_closed = 0.0
         self._dialog_asset_types_popup_last_closed = 0.0
         self._dialog_asset_types_popup: QMenu | None = None
@@ -938,7 +838,7 @@ class ReplacerConfigWindow(QDialog):
         self._registered_module_interceptors: list[RandoStuffTab | SubplaceJoinerTab] = []
         self._group_depth_by_path: dict[tuple[int, ...], int] = {}
         self._refreshing_tree = False
-        self._tree_config_name = self.config_manager.last_config
+        self._tree_config_name = self.profiles.shown
         self._tab_pages: dict[str, QWidget] = {}
         self._tab_indices: dict[str, int] = {}
         self._proxy_gates: list[ProxyGate] = []
@@ -962,16 +862,16 @@ class ReplacerConfigWindow(QDialog):
             | Qt.WindowType.WindowCloseButtonHint
         )
         # Apply always on top if enabled
-        if self.config_manager.always_on_top:
+        if self.app_config.settings.always_on_top:
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
+        glass.theme.prepare(self)
 
         self._setup_ui()
-        self._set_icon()
         self._refresh_tree()
 
         # Restore geometry
-        geometry_hex = self.config_manager.window_geometry
+        geometry_hex = self.app_config.layout.window_geometry
         if geometry_hex:
             self.restoreGeometry(QByteArray.fromHex(geometry_hex.encode('utf-8')))
 
@@ -1002,13 +902,13 @@ class ReplacerConfigWindow(QDialog):
         self._preload.cancel()
         if self._cache_viewer_tab is not None:
             self._cache_viewer_tab.shutdown()
-        self.config_manager.window_geometry = bytes(self.saveGeometry().toHex().data()).decode(
+        self.app_config.layout.window_geometry = bytes(self.saveGeometry().toHex().data()).decode(
             'utf-8'
         )
         self._unregister_module_interceptors()
         if (
             self._system_tray is not None
-            and self._system_tray.config_manager.close_to_tray
+            and self._system_tray.app_config.settings.close_to_tray
             and not self._system_tray.exiting
         ):
             with _BestEffortExceptionGuard():
@@ -1018,11 +918,11 @@ class ReplacerConfigWindow(QDialog):
     @property
     def _replacement_rules(self) -> _RuleList:
         # Preserve unknown imported entries and their positions
-        return list(self.config_manager.replacement_rules)
+        return list(self.profiles.rules(self.profiles.shown))
 
     @_replacement_rules.setter
     def _replacement_rules(self, rules: _RuleList) -> None:
-        self.config_manager.replacement_rules = [require_json_value(rule) for rule in rules]
+        self.profiles.set_rules(self.profiles.shown, [require_json_value(rule) for rule in rules])
 
     def _unregister_module_interceptors(self) -> None:
         if self.proxy_master is None:
@@ -1034,11 +934,6 @@ class ReplacerConfigWindow(QDialog):
             ):
                 self.proxy_master.unregister_module_interceptor(module)
         self._registered_module_interceptors = []
-
-    def _set_icon(self) -> None:
-        """Set window icon."""
-        if icon_path := get_icon_path():
-            self.setWindowIcon(QIcon(str(icon_path)))
 
     def _setup_ui(self) -> None:
         """Setup the UI with tabs."""
@@ -1106,11 +1001,11 @@ class ReplacerConfigWindow(QDialog):
         # One bottom bar for every MVSDsion tab: sync status and the Sync button
         from .mvsdsion_bar import SyncBar
 
-        self._mvsdsion_bar = SyncBar(service, self._clear_roblox_cache)
+        self._mvsdsion_bar = SyncBar(service, delete_cache.show_delete_cache_window)
         main_layout.addWidget(self._mvsdsion_bar)
 
         self.setLayout(main_layout)
-        self.set_proxy_features_enabled(self.config_manager.proxy_features_enabled)
+        self.set_proxy_features_enabled(self.app_config.settings.proxy_features_enabled)
 
         # Setup keyboard shortcuts
         undo_shortcut = QShortcut(QKeySequence('Ctrl+Z'), self)
@@ -1126,7 +1021,6 @@ class ReplacerConfigWindow(QDialog):
         escape_shortcut.activated.connect(self.close)
 
         self._command_palette = command_palette.install(self, self._palette_commands)
-        command_palette.fade_tabs(self.tab_widget)
         from .motion import SlidingTabRail, install_button_pop
         from .mvsdsion_common import fusion_tabs_qss, is_glass
 
@@ -1146,14 +1040,12 @@ class ReplacerConfigWindow(QDialog):
 
         style_tabs()
         ThemeManager.events().changed.connect(style_tabs)
-        glass.theme.configure(self.config_manager)
+        glass.theme.configure(self.app_config.settings)
         glass.theme.attach(self)
-        ThemeManager.events().changed.connect(self._update_page_margins)
         # Switching to/from the frameless Glass style can push the bottom bar off screen
         ThemeManager.events().changed.connect(lambda *_args: QTimer.singleShot(0, self._keep_on_screen))
         self._popup_theme_style = glass.theme.active
         ThemeManager.events().changed.connect(self._reset_popup_widgets_after_style_change)
-        self._update_page_margins()
 
     def _reset_popup_widgets_after_style_change(self) -> None:
         """Replace cached widget-action popups when their owning Qt theme changes."""
@@ -1185,15 +1077,11 @@ class ReplacerConfigWindow(QDialog):
         self._rebuild_editing_menu()
         self._rebuild_enabled_menu()
 
-        from fleasion.cache.asset_type_filter import CategoryFilterPopup
-
-        old_asset_types = self.asset_types_popup
-        asset_types = CategoryFilterPopup(parent=self)
-        asset_types.filters_changed.connect(self._on_asset_types_changed)
-        asset_types.aboutToHide.connect(self._mark_asset_types_popup_closed)
-        self.asset_types_popup = asset_types
-        old_asset_types.close()
-        old_asset_types.deleteLater()
+        # An Asset Types popup that was never opened is built later in the new style
+        if (old_asset_types := self._asset_types_popup) is not None:
+            self._asset_types_popup = self._new_asset_types_popup()
+            old_asset_types.close()
+            old_asset_types.deleteLater()
         self._asset_types_popup_last_closed = 0.0
 
         if (dialog_popup := self._dialog_asset_types_popup) is not None:
@@ -1218,18 +1106,13 @@ class ReplacerConfigWindow(QDialog):
         if (x, y) != (frame.x(), frame.y()):
             self.move(x, y)
 
-    def _update_page_margins(self) -> None:
-        self._replacer_content_layout.setContentsMargins(
-            *page_content_margins(glass=glass.theme.active)
-        )
-
     def _install_tab(self, name: str, widget: QWidget, *, enabled: bool = True) -> None:
         page = self._tab_pages[name]
         layout = cast('QVBoxLayout', page.layout())
         layout.addWidget(widget)
         self.tab_widget.setTabEnabled(self._tab_indices[name], enabled)
         glass.chrome.sync_dashboard_tabs(self)
-        self.set_proxy_features_enabled(self.config_manager.proxy_features_enabled)
+        self.set_proxy_features_enabled(self.app_config.settings.proxy_features_enabled)
         if name == 'settings' and self._pending_open_settings_tab:
             self.open_settings_tab()
 
@@ -1244,11 +1127,11 @@ class ReplacerConfigWindow(QDialog):
             self._pending_open_settings_tab = False
 
     def _preload_tabs(self) -> Generator[None]:
-        config = self.config_manager
+        config = self.app_config
         # The account selector feeds the joiner, so construct it first
         rando_tab = RandoStuffTab(
             parent=self._tab_pages['miscellaneous'],
-            config_manager=config,
+            app_config=config,
             proxy_master=self.proxy_master,
             defer_setup=True,
         )
@@ -1265,7 +1148,6 @@ class ReplacerConfigWindow(QDialog):
         yield
         subplace_tab = SubplaceJoinerTab(
             rando_tab=self._rando_stuff_tab,
-            config_manager=config,
             parent=self._tab_pages['subplace_joiner'],
             defer_setup=True,
             proxy_master=self.proxy_master,
@@ -1281,9 +1163,10 @@ class ReplacerConfigWindow(QDialog):
             self._registered_module_interceptors.append(self._subplace_tab)
         yield
         self._proxy_traffic_tab = ProxyTrafficTab(
-            config_manager=config,
+            config.settings,
             parent=self._tab_pages['proxy'],
             proxy_master=self.proxy_master,
+            layout=config.layout,
         )
         self._install_tab('proxy', self._proxy_traffic_tab)
         yield
@@ -1300,6 +1183,7 @@ class ReplacerConfigWindow(QDialog):
         if self.proxy_master is not None:
             cache_tab = self._create_cache_tab()
             yield from cache_tab.build_ui()
+            self._follow_cache_display(cache_tab)
             self._cache_viewer_tab = cache_tab
             cache_tab.initial_population_finished.connect(self._enable_scraper_tab)
             self._install_tab('scraper', cache_tab, enabled=cache_tab.initial_population_ready)
@@ -1308,7 +1192,7 @@ class ReplacerConfigWindow(QDialog):
             tab = ModificationsTab(
                 self._mod_manager,
                 self.roblox_monitor,
-                config_manager=config,
+                app_config=config,
                 proxy_master=self.proxy_master,
                 hotkey_controller=self._hotkey_controller,
                 parent=self._tab_pages['modifications'],
@@ -1327,7 +1211,7 @@ class ReplacerConfigWindow(QDialog):
 
     def _palette_commands(self) -> list[Command]:
         """Everything the Ctrl+K palette can do from the dashboard."""
-        config = self.config_manager
+        config = self.app_config
         go_to = tr('ui.gui.command_palette.kind_go_to')
         commands = [
             Command(
@@ -1338,8 +1222,8 @@ class ReplacerConfigWindow(QDialog):
             for index in range(self.tab_widget.count())
             if self.tab_widget.isTabEnabled(index) and self.tab_widget.isTabVisible(index)
         ]
-        for name in config.config_names:
-            enabled = config.is_config_enabled(name)
+        for name in self.profiles.names():
+            enabled = self.profiles.is_enabled(name)
             commands.append(
                 Command(
                     name,
@@ -1364,24 +1248,17 @@ class ReplacerConfigWindow(QDialog):
                     label,
                     partial(
                         ThemeManager.set_preference,
-                        config,
+                        config.settings,
                         cast("Literal['style', 'color_mode', 'accent']", key),
                         name,
                     ),
                 )
                 for name in choices
             )
-        kind_backdrop = tr('settings.appearance.glass_backdrop_tooltip')
-        commands.extend(
-            Command(
-                glass.backdrop_label(mode), kind_backdrop, partial(glass.theme.set_backdrop, mode)
-            )
-            for mode in glass.BACKDROPS
-        )
         kind_action = tr('ui.gui.command_palette.kind_action')
         actions = (
             (tr('ui.gui.conflicts.palette'), self._conflict_badge.show_dialog),
-            (tr('ui.gui.replacer_config.clear_cache'), self._clear_roblox_cache),
+            (tr('ui.gui.delete_cache.clear_cache'), delete_cache.show_delete_cache_window),
             (tr('ui.gui.replacer_config.open_configs'), self._open_configs_folder),
             (tr('ui.gui.replacer_config.scraped_games'), self._open_prejsons_browser),
             (tr('ui.gui.replacer_config.undo_ctrl_z'), self._do_undo),
@@ -1391,26 +1268,8 @@ class ReplacerConfigWindow(QDialog):
         commands.extend(Command(title, kind_action, run) for title, run in actions)
         return commands
 
-    def _apply_theme(self, theme_name: str) -> None:
-        if self._system_tray is not None:
-            # Goes through the tray so its theme checkmarks stay in sync
-            self._system_tray.set_theme(theme_name)
-        else:
-            self.config_manager.theme = theme_name
-            ThemeManager.apply_from_config(self.config_manager)
-            self.refresh_settings_tab()
-
     def _proxy_required(self, widget: QWidget) -> ProxyGate:
-        managed_launch_needed = (
-            sys.platform == 'darwin'
-            and macos_rosemary_gate.MACOS_ROSEMARY_AVAILABLE
-            and not self.config_manager.macos_rosemary_enabled
-        )
-        gate = ProxyGate(
-            widget,
-            message=tr('settings.proxy.macos_managed') if managed_launch_needed else None,
-            parent=self.tab_widget,
-        )
+        gate = ProxyGate(widget, parent=self.tab_widget)
         self._proxy_gates.append(gate)
         return gate
 
@@ -1425,31 +1284,14 @@ class ReplacerConfigWindow(QDialog):
 
     def _env_proxy_effective_enabled(self) -> bool:
         return bool(
-            self.config_manager.proxy_features_enabled and self.config_manager.proxy_mode == 'env'
+            self.app_config.settings.proxy_features_enabled
+            and self.app_config.settings.proxy_mode is ProxyMode.ENV
         )
 
     def refresh_env_proxy_gate(self) -> None:
         enabled = self._env_proxy_effective_enabled()
         for gate in self._env_proxy_gates:
             gate.set_proxy_enabled(enabled)
-
-    def refresh_settings_tab(self) -> None:
-        if self._settings_tab is not None:
-            self._settings_tab.refresh_from_config()
-
-    def apply_cache_viewer_display_setting(
-        self,
-        setting: Literal['show_names', 'show_creator_id'],
-        *,
-        enabled: bool,
-    ) -> None:
-        tab = self._cache_viewer_tab
-        if tab is None:
-            return
-        if setting == 'show_names':
-            tab.set_show_names(enabled)
-        else:
-            tab.set_show_creator_id(enabled)
 
     def set_cache_scraper_enabled(self, *, enabled: bool) -> None:
         if self._settings_tab is not None:
@@ -1458,8 +1300,12 @@ class ReplacerConfigWindow(QDialog):
             self._cache_viewer_tab.set_cache_scraper_enabled(enabled)
 
     def set_proxy_features_enabled(self, enabled: bool) -> None:
+        # On macOS, users may edit profiles before their first managed launch
+        editable = enabled or (
+            sys.platform == 'darwin' and macos_rosemary_gate.MACOS_ROSEMARY_AVAILABLE
+        )
         for gate in self._proxy_gates:
-            gate.set_proxy_enabled(enabled)
+            gate.set_proxy_enabled(editable)
         if self._cache_viewer_tab is not None:
             self._cache_viewer_tab.set_proxy_features_enabled(enabled)
         if self._rando_stuff_tab is not None:
@@ -1476,7 +1322,7 @@ class ReplacerConfigWindow(QDialog):
         content = QWidget()
         content_layout = QVBoxLayout(content)
         self._replacer_content_layout = content_layout
-        content_layout.setContentsMargins(*page_content_margins(glass=glass.theme.active))
+        PageMargins(content_layout, page_content_margins)
         content_layout.setSpacing(GAP)
         replacer_layout.addWidget(content, 1)
 
@@ -1517,13 +1363,32 @@ class ReplacerConfigWindow(QDialog):
             self.proxy_master.cache_manager,
             self.proxy_master.cache_scraper,
             self._tab_pages['scraper'],
-            config_manager=self.config_manager,
+            self.app_config.settings,
+            layout=self.app_config.layout,
             defer_setup=True,
         )
         # Store direct reference so Send-to-Replacer can find the entry fields
         # regardless of how Qt re-parents the widget when added to QTabWidget.
         tab.replacer_window = self
         return tab
+
+    def _follow_cache_display(self, tab: CacheViewerTab) -> None:
+        """Keep the built cache tab's name and creator columns in step with their settings."""
+        settings = self.app_config.settings
+
+        def show_names() -> None:
+            tab.set_show_names(settings.show_names)
+
+        def show_creator_id() -> None:
+            tab.set_show_creator_id(settings.show_creator_id)
+
+        settings.follow(tab, 'show_names', slot=show_names)
+        settings.follow(tab, 'show_creator_id', slot=show_creator_id)
+
+        # Catch up on a change made while the tab was still being built; each
+        # redraws only if its value differs from what the tab shows
+        show_names()
+        show_creator_id()
 
     def _create_config_section(self, parent_layout: QVBoxLayout) -> None:
         """Create the configuration selector section."""
@@ -1540,7 +1405,7 @@ class ReplacerConfigWindow(QDialog):
         # Use button with menu (same style as enabled configs)
         # Prepend a single space plus a tiny hair-space to give a subtle gap
         self.config_menu_btn = QPushButton(
-            tr('ui.gui.replacer_config.value', value0=self.config_manager.last_config)
+            tr('ui.gui.replacer_config.value', value0=self.profiles.shown)
         )
         self.config_menu = _ScrollableConfigMenu(self.config_menu_btn)
         self.config_menu.aboutToShow.connect(self._rebuild_editing_menu)
@@ -1600,7 +1465,7 @@ class ReplacerConfigWindow(QDialog):
         # Label
         label_layout = QHBoxLayout()
         title_label = QLabel(tr('ui.gui.replacer_config.replacement_profiles'))
-        title_label.setStyleSheet('font-weight: bold;')
+        style_text(title_label, bold=True)
         label_layout.addWidget(title_label)
 
         label_layout.addStretch()
@@ -1651,16 +1516,8 @@ class ReplacerConfigWindow(QDialog):
         parent_layout.addWidget(self.tree)
 
     def _load_replacer_column_widths(self) -> dict[str, int]:
-        saved = self.config_manager.settings.get('replacer_column_widths')
-        if not isinstance(saved, dict):
-            return {}
-        return {
-            key: width
-            for key in _REPLACER_COLUMN_KEYS[:-1]
-            if isinstance(width := saved.get(key), int)
-            and not isinstance(width, bool)
-            and width > 0
-        }
+        saved = self.app_config.layout.column_widths('replacer')
+        return {key: saved[key] for key in _REPLACER_COLUMN_KEYS[:-1] if key in saved}
 
     def _on_replacer_column_resized(self, index: int, _old_size: int, new_size: int) -> None:
         if not 0 <= index < len(_REPLACER_COLUMN_KEYS) - 1:
@@ -1671,8 +1528,7 @@ class ReplacerConfigWindow(QDialog):
         if self._replacer_column_widths.get(key) == new_size:
             return
         self._replacer_column_widths[key] = new_size
-        self.config_manager.settings['replacer_column_widths'] = dict(self._replacer_column_widths)
-        self.config_manager.save()
+        self.app_config.layout.set_column_widths('replacer', self._replacer_column_widths)
 
     def _create_edit_section(self, parent_layout: QVBoxLayout) -> None:
         """Create the add/edit profile section."""
@@ -1714,11 +1570,6 @@ class ReplacerConfigWindow(QDialog):
         self.asset_types_btn = QPushButton(tr('ui.gui.replacer_config.asset_types'))
         _ensure_text_width(self.asset_types_btn, 80)
         self.asset_types_btn.clicked.connect(self._show_asset_types_popup)
-        from fleasion.cache import asset_type_filter
-
-        self.asset_types_popup = asset_type_filter.CategoryFilterPopup(parent=self)
-        self.asset_types_popup.filters_changed.connect(self._on_asset_types_changed)
-        self.asset_types_popup.aboutToHide.connect(self._mark_asset_types_popup_closed)
         ids_layout.addWidget(self.asset_types_btn)
 
         edit_layout.addLayout(ids_layout)
@@ -1770,37 +1621,34 @@ class ReplacerConfigWindow(QDialog):
         footer_layout = footer_widget.content_layout
 
         self._configs_path_label = _ElidedLabel(
-            tr('ui.gui.replacer_config.configs_value', value0=self.config_manager.configs_folder)
+            tr('ui.gui.replacer_config.configs_value', value0=self.profiles.folder)
         )
-        self._configs_path_label.setStyleSheet('color: gray; font-size: 8pt; padding-left: 5px;')
+        style_text(self._configs_path_label, tone='muted', point_size=8)
+        self._configs_path_label.setContentsMargins(5, 0, 0, 0)
         footer_layout.addWidget(self._configs_path_label)
 
         footer_layout.addStretch()
 
         if sys.platform == 'darwin' and macos_rosemary_gate.MACOS_ROSEMARY_AVAILABLE:
-            from .macos_rosemary_launch import ManagedRobloxLaunch
-
             self._macos_rosemary_launch = ManagedRobloxLaunch(
-                self, self.config_manager, self.proxy_master
+                self,
+                self.app_config,
+                self.proxy_master,
+                framerate_cap=(
+                    self._mod_manager.managed_framerate_cap
+                    if self._mod_manager is not None
+                    else None
+                ),
             )
             launch_btn = QPushButton(tr('macos_rosemary.button'))
             launch_btn.setObjectName('LaunchRobloxWithFleasion')
             launch_btn.clicked.connect(self._macos_rosemary_launch.launch)
             footer_layout.addWidget(launch_btn)
 
-        self._conflict_badge = ConflictBadge(self.config_manager)
+        self._conflict_badge = ConflictBadge(self.app_config.profiles)
         footer_layout.addWidget(self._conflict_badge)
 
-        help_btn = QPushButton(tr('ui.gui.replacer_config.text_2'))
-        help_btn.setFlat(True)
-        help_btn.setFixedWidth(24)
-        help_btn.setToolTip(tr('ui.gui.replacer_config.view_keybinds'))
-        help_btn.clicked.connect(self._show_keybinds_help)
-        footer_layout.addWidget(help_btn)
-
-        clear_cache_btn = QPushButton(tr('ui.gui.replacer_config.clear_cache'))
-        clear_cache_btn.clicked.connect(self._clear_roblox_cache)
-        footer_layout.addWidget(clear_cache_btn)
+        footer_layout.addWidget(delete_cache.ClearCacheButton())
 
         configs_btn = QPushButton(tr('ui.gui.replacer_config.open_configs'))
         configs_btn.clicked.connect(self._open_configs_folder)
@@ -1810,21 +1658,21 @@ class ReplacerConfigWindow(QDialog):
         undo_btn.clicked.connect(self._do_undo)
         footer_layout.addWidget(undo_btn)
 
+        help_btn = QPushButton(tr('ui.gui.replacer_config.text_2'))
+        help_btn.setFixedWidth(28)
+        help_btn.setToolTip(tr('ui.gui.replacer_config.view_keybinds'))
+        help_btn.clicked.connect(self._show_keybinds_help)
+        footer_layout.addWidget(help_btn)
+
         parent_layout.addWidget(footer_widget)
 
     def _open_configs_folder(self) -> None:
-        """Open the same config folder used by this window's ConfigManager."""
-        configs_folder = self.config_manager.configs_folder
+        """Open the same config folder used by this window's AppConfig."""
+        configs_folder = self.profiles.folder
         self._configs_path_label.set_full_text(
             tr('ui.gui.replacer_config.configs_value', value0=configs_folder)
         )
         open_folder(configs_folder)
-
-    def _clear_roblox_cache(self) -> None:
-        from . import delete_cache
-
-        window = delete_cache.DeleteCacheWindow()
-        window.show()
 
     def _show_keybinds_help(self) -> None:
         msg = QMessageBox(self)
@@ -1835,8 +1683,6 @@ class ReplacerConfigWindow(QDialog):
 
     def _open_prejsons_browser(self) -> None:
         """Open the PreJsons browser dialog."""
-        from . import prejsons_dialog
-
         try:
             if self._prejsons_dialog is not None:
                 self._prejsons_dialog.show()
@@ -1846,7 +1692,7 @@ class ReplacerConfigWindow(QDialog):
         except RuntimeError:
             self._prejsons_dialog = None
 
-        dialog = prejsons_dialog.PreJsonsDialog(self)
+        dialog = prejsons_dialog.PreJsonsDialog(self, self.app_config.settings)
 
         def clear_prejson_dialog(*_args: object) -> None:
             self._prejsons_dialog = None
@@ -1865,12 +1711,12 @@ class ReplacerConfigWindow(QDialog):
         self.config_enabled_vars.clear()
 
         # Clean up enabled configs that no longer exist on disk
-        current_configs = self.config_manager.config_names
-        enabled = self.config_manager.enabled_configs
+        current_configs = self.profiles.names()
+        enabled = self.profiles.enabled
         enabled_set = set(enabled)
         for name in enabled[:]:  # Copy list to allow modification
             if name not in current_configs:
-                self.config_manager.set_config_enabled(name, enabled=False)
+                self.profiles.set_enabled(name, enabled=False)
 
         self.enabled_menu.set_entries(
             [
@@ -1889,11 +1735,11 @@ class ReplacerConfigWindow(QDialog):
         self.config_enabled_vars.update(self.enabled_menu.item_widgets)
 
         self._update_enabled_menu_text()
-        self.enabled_menu.constrain_to_button(self.enabled_menu_btn)
+        self.enabled_menu.constrain_to_widget(self.enabled_menu_btn)
 
     def _update_enabled_menu_text(self) -> None:
         """Update the enabled menu button text."""
-        enabled = self.config_manager.enabled_configs
+        enabled = self.profiles.enabled
         if not enabled:
             self.enabled_menu_btn.setText(tr('ui.gui.replacer_config.no_configs_enabled'))
             _ensure_text_width(self.enabled_menu_btn)
@@ -1909,7 +1755,7 @@ class ReplacerConfigWindow(QDialog):
 
     def _on_config_toggle(self, name: str, checked: bool) -> None:
         """Handle config toggle."""
-        self.config_manager.set_config_enabled(name, checked)
+        self.profiles.set_enabled(name, checked)
         self._update_enabled_menu_text()
         status = 'Enabled' if checked else 'Disabled'
         log_buffer.log('Config', f'{status}: {name}')
@@ -2251,7 +2097,7 @@ class ReplacerConfigWindow(QDialog):
             self.tree.sortItems(sort_column, sort_order)
         finally:
             self._refreshing_tree = False
-        self._tree_config_name = self.config_manager.last_config
+        self._tree_config_name = self.profiles.shown
         has_groups = has_groups or self._config_has_groups(rules)
         self.tree.setDragEnabled(has_groups)
         self.tree.setAcceptDrops(has_groups)
@@ -2267,10 +2113,10 @@ class ReplacerConfigWindow(QDialog):
 
     def _sync_config_state_from_disk(self, *, update_enabled_menu: bool = True) -> bool:
         """Refresh config settings from disk and update dependent UI."""
-        previous_config = self.config_manager.settings.get('last_config', 'Default')
+        previous_config = self.profiles.shown
         previous_tree_config = self._tree_config_name
-        changed = self.config_manager.reconcile_configs()
-        current_config = self.config_manager.last_config
+        changed = self.profiles.reconcile()
+        current_config = self.profiles.shown
         selected_config_changed = previous_config != current_config
         tree_config_changed = previous_tree_config != current_config
 
@@ -2291,8 +2137,8 @@ class ReplacerConfigWindow(QDialog):
     def _rebuild_editing_menu(self) -> None:
         """Rebuild the editing config menu."""
         self._sync_config_state_from_disk()
-        current_configs = self.config_manager.config_names
-        enabled = set(self.config_manager.enabled_configs)
+        current_configs = self.profiles.names()
+        enabled = set(self.profiles.enabled)
 
         entries: list[_ConfigMenuEntry] = []
         for name in current_configs:
@@ -2314,15 +2160,15 @@ class ReplacerConfigWindow(QDialog):
         )
         # Ensure the Editing button reflects the enabled state after rebuild
         self._update_editing_button_style()
-        self.config_menu.constrain_to_button(self.config_menu_btn)
+        self.config_menu.constrain_to_widget(self.config_menu_btn)
 
     def _on_config_select(self, name: str) -> None:
         """Handle config selection from menu."""
         self._sync_config_state_from_disk()
-        if name not in self.config_manager.config_names:
+        if name not in self.profiles.names():
             return
-        if name != self.config_manager.last_config:
-            self.config_manager.last_config = name
+        if name != self.profiles.shown:
+            self.profiles.show(name)
             # Keep a single space plus a hair-space between icon and text
             self.config_menu_btn.setText(tr('ui.gui.replacer_config.value', value0=name))
             self.undo_manager.clear()
@@ -2337,11 +2183,11 @@ class ReplacerConfigWindow(QDialog):
         is not enabled in the Enabled: menu.
         """
         # Guard if UI not yet created
-        if not hasattr(self, 'config_menu_btn') or not hasattr(self, 'config_manager'):
+        if not hasattr(self, 'config_menu_btn') or not hasattr(self, 'app_config'):
             return
 
-        name = self.config_manager.last_config
-        enabled = self.config_manager.is_config_enabled(name)
+        name = self.profiles.shown
+        enabled = self.profiles.is_enabled(name)
 
         # Set the same small colored dot icon on the parent dropdown button
         color = '#55cc66' if enabled else '#cc5555'
@@ -2371,7 +2217,7 @@ class ReplacerConfigWindow(QDialog):
         current_val = self.replacement_entry.text().strip(' \t"\'')
         initial_dir = ''
         if current_val:
-            path = resolve_local_replacement_path(current_val)
+            path = self.profiles.resolve_local_path(current_val)
             if path.parent.exists():
                 initial_dir = str(path.parent)
 
@@ -2382,15 +2228,15 @@ class ReplacerConfigWindow(QDialog):
             tr('ui.gui.replacer_config.all_files'),
         )
         if file_path:
-            self.replacement_entry.setText(local_replacement_path_for_storage(file_path))
+            self.replacement_entry.setText(self.profiles.portable_local_path(file_path))
 
     def _store_dropped_replacement_path(self, file_path: str) -> None:
         """Make dropped Configs assets portable while preserving external paths."""
-        self.replacement_entry.setText(local_replacement_path_for_storage(file_path))
+        self.replacement_entry.setText(self.profiles.portable_local_path(file_path))
 
     def _config_action(self, action: str) -> None:
         """Handle config management actions."""
-        current = self.config_manager.last_config
+        current = self.profiles.shown
 
         if action == 'new':
             name, ok = QInputDialog.getText(
@@ -2398,13 +2244,13 @@ class ReplacerConfigWindow(QDialog):
             )
             if ok and name:
                 name = name.strip()
-                if not self.config_manager.is_valid_config_name(name):
+                if not ConfigProfiles.is_valid_name(name):
                     QMessageBox.warning(
                         self,
                         tr('ui.gui.replacer_config.invalid_name'),
                         tr('ui.gui.replacer_config.config_names_cannot_contain'),
                     )
-                elif not self.config_manager.create_config(name):
+                elif not self.profiles.create(name):
                     QMessageBox.warning(
                         self,
                         tr('ui.gui.replacer_config.invalid_name'),
@@ -2414,7 +2260,7 @@ class ReplacerConfigWindow(QDialog):
                         ),
                     )
                 else:
-                    self.config_manager.last_config = name
+                    self.profiles.show(name)
                     self.undo_manager.clear()
                     self.undo_manager.save_state(self._replacement_rules, copy_state=False)
                     self._refresh_combo()
@@ -2428,13 +2274,13 @@ class ReplacerConfigWindow(QDialog):
             )
             if ok and name:
                 name = name.strip()
-                if not self.config_manager.is_valid_config_name(name):
+                if not ConfigProfiles.is_valid_name(name):
                     QMessageBox.warning(
                         self,
                         tr('ui.gui.replacer_config.invalid_name'),
                         tr('ui.gui.replacer_config.config_names_cannot_contain'),
                     )
-                elif not self.config_manager.duplicate_config(current, name):
+                elif not self.profiles.duplicate(current, name):
                     QMessageBox.warning(
                         self,
                         tr('ui.gui.replacer_config.invalid_name'),
@@ -2444,7 +2290,7 @@ class ReplacerConfigWindow(QDialog):
                         ),
                     )
                 else:
-                    self.config_manager.last_config = name
+                    self.profiles.show(name)
                     self.undo_manager.clear()
                     self.undo_manager.save_state(self._replacement_rules, copy_state=False)
                     self._refresh_combo()
@@ -2459,13 +2305,13 @@ class ReplacerConfigWindow(QDialog):
             )
             if ok and name:
                 name = name.strip()
-                if not self.config_manager.is_valid_config_name(name):
+                if not ConfigProfiles.is_valid_name(name):
                     QMessageBox.warning(
                         self,
                         tr('ui.gui.replacer_config.invalid_name'),
                         tr('ui.gui.replacer_config.config_names_cannot_contain'),
                     )
-                elif name != current and not self.config_manager.rename_config(current, name):
+                elif name != current and not self.profiles.rename(current, name):
                     QMessageBox.warning(
                         self,
                         tr('ui.gui.replacer_config.invalid_name'),
@@ -2478,7 +2324,7 @@ class ReplacerConfigWindow(QDialog):
                     self._refresh_combo()
 
         elif action == 'delete':
-            if len(self.config_manager.config_names) <= 1:
+            if len(self.profiles.names()) <= 1:
                 QMessageBox.critical(
                     self,
                     tr('ui.gui.replacer_config.error'),
@@ -2493,7 +2339,7 @@ class ReplacerConfigWindow(QDialog):
                     QMessageBox.StandardButton.Yes,
                 )
                 if reply == QMessageBox.StandardButton.Yes:
-                    self.config_manager.delete_config(current)
+                    self.profiles.delete(current)
                     self.undo_manager.clear()
                     self.undo_manager.save_state(self._replacement_rules, copy_state=False)
                     self._refresh_combo()
@@ -2788,13 +2634,11 @@ class ReplacerConfigWindow(QDialog):
         dialog = QDialog(self)
         dialog.setWindowTitle(tr('ui.gui.replacer_config.asset_ids_value', value0=name))
         dialog.resize(400, 350)
-        if icon_path := get_icon_path():
-            dialog.setWindowIcon(QIcon(str(icon_path)))
 
         layout = QVBoxLayout()
 
         title = QLabel(tr('ui.gui.replacer_config.profile_value', value0=name))
-        title.setStyleSheet('font-weight: bold;')
+        style_text(title, bold=True)
         layout.addWidget(title)
 
         count_label = QLabel(
@@ -2849,8 +2693,6 @@ class ReplacerConfigWindow(QDialog):
 
         def show_dialog_types_popup() -> None:
             def on_filters_changed(filters: set[int | str]) -> None:
-                from fleasion.cache import cache_manager as cache_manager_module
-
                 curr_content = text_edit.toPlainText().strip()
                 curr_ids = self._parse_ids(curr_content.replace('\n', ','))
                 new_ids: list[int | str] = []
@@ -2858,28 +2700,21 @@ class ReplacerConfigWindow(QDialog):
                     if isinstance(item, int):
                         new_ids.append(item)
                     else:
-                        is_mapped = False
-                        if item in virtual_anim_types:
-                            is_mapped = True
-                        else:
-                            for name in cache_manager_module.CacheManager.ASSET_TYPES.values():
-                                if name.lower() == item.lower():
-                                    is_mapped = True
-                                    break
+                        is_mapped = (
+                            item in virtual_anim_types or AssetType.from_name(item) is not None
+                        )
                         if not is_mapped:
                             new_ids.append(item)
                 for tid in filters:
                     if tid in virtual_anim_types:
                         new_ids.append(tid)
-                    elif tid in cache_manager_module.CacheManager.ASSET_TYPES:
-                        new_ids.append(cache_manager_module.CacheManager.ASSET_TYPES[tid])
+                    elif isinstance(tid, int) and (asset_type := AssetType.of(tid)) is not None:
+                        new_ids.append(asset_type.name)
 
                 if new_ids:
                     text_edit.setPlainText('\n'.join(str(i) for i in new_ids))
                 else:
                     text_edit.setPlainText('')
-
-            from fleasion.cache import asset_type_filter, cache_manager as cache_manager_module
 
             if time.monotonic() - self._dialog_asset_types_popup_last_closed < 0.25:
                 return
@@ -2895,10 +2730,8 @@ class ReplacerConfigWindow(QDialog):
                     if item in virtual_anim_types:
                         active_filters.add(item)
                         continue
-                    for tid, name in cache_manager_module.CacheManager.ASSET_TYPES.items():
-                        if name.lower() == item.lower():
-                            active_filters.add(tid)
-                            break
+                    if (asset_type := AssetType.from_name(item)) is not None:
+                        active_filters.add(int(asset_type))
 
             popup = getattr(self, '_dialog_asset_types_popup', None)
             if popup is not None:
@@ -2911,7 +2744,7 @@ class ReplacerConfigWindow(QDialog):
                     popup = None
 
             if popup is None:
-                popup = asset_type_filter.CategoryFilterPopup(
+                popup = type_filter_popup.CategoryFilterPopup(
                     parent=dialog, active_filters=active_filters
                 )
                 popup.filters_changed.connect(on_filters_changed)
@@ -2958,8 +2791,6 @@ class ReplacerConfigWindow(QDialog):
         dialog = QDialog(self)
         dialog.setWindowTitle(tr('ui.gui.replacer_config.edit_replacement'))
         dialog.resize(400, 100)
-        if icon_path := get_icon_path():
-            dialog.setWindowIcon(QIcon(str(icon_path)))
 
         layout = QVBoxLayout()
         label = QLabel(tr('ui.gui.replacer_config.replacement_id_url_file_path_or_empty'))
@@ -2970,7 +2801,7 @@ class ReplacerConfigWindow(QDialog):
         line_edit.setToolTip(_replacement_path_tooltip())
 
         def _store_dropped_path(file_path: str) -> None:
-            line_edit.setText(local_replacement_path_for_storage(file_path))
+            line_edit.setText(self.profiles.portable_local_path(file_path))
 
         line_edit.fileDropped.connect(_store_dropped_path)
         layout.addWidget(line_edit)
@@ -2985,7 +2816,7 @@ class ReplacerConfigWindow(QDialog):
             current_val = line_edit.text().strip(' \t"\'')
             initial_dir = ''
             if current_val:
-                path = resolve_local_replacement_path(current_val)
+                path = self.profiles.resolve_local_path(current_val)
                 if path.parent.exists():
                     initial_dir = str(path.parent)
 
@@ -2996,7 +2827,7 @@ class ReplacerConfigWindow(QDialog):
                 tr('ui.gui.replacer_config.all_files'),
             )
             if path:
-                line_edit.setText(local_replacement_path_for_storage(path))
+                line_edit.setText(self.profiles.portable_local_path(path))
                 dialog.accept()
 
         browse_btn.clicked.connect(_on_browse)
@@ -3035,7 +2866,7 @@ class ReplacerConfigWindow(QDialog):
         if (
             new_mode == 'local'
             and 'local_path' in extra
-            and not resolve_local_replacement_path(extra['local_path']).is_file()
+            and not self.profiles.resolve_local_path(extra['local_path']).is_file()
         ):
             QMessageBox.critical(
                 self,
@@ -3073,8 +2904,6 @@ class ReplacerConfigWindow(QDialog):
 
         dialog = QDialog(self)
         dialog.setWindowTitle(tr('ui.gui.replacer_config.filters_title'))
-        if icon_path := get_icon_path():
-            dialog.setWindowIcon(QIcon(str(icon_path)))
         layout = QVBoxLayout(dialog)
         help_label = QLabel(tr('ui.gui.replacer_config.filters_help'))
         help_label.setWordWrap(True)
@@ -3147,10 +2976,23 @@ class ReplacerConfigWindow(QDialog):
                 ids.append(part)
         return ids
 
+    @property
+    def asset_types_popup(self) -> type_filter_popup.CategoryFilterPopup:
+        """Asset Types popup, built on first use since it holds about 80 checkboxes."""
+        popup = self._asset_types_popup
+        if popup is None:
+            popup = self._new_asset_types_popup()
+            self._asset_types_popup = popup
+        return popup
+
+    def _new_asset_types_popup(self) -> type_filter_popup.CategoryFilterPopup:
+        popup = type_filter_popup.CategoryFilterPopup(parent=self)
+        popup.filters_changed.connect(self._on_asset_types_changed)
+        popup.aboutToHide.connect(self._mark_asset_types_popup_closed)
+        return popup
+
     def _show_asset_types_popup(self) -> None:
         """Show the asset types popup menu."""
-        from fleasion.cache import cache_manager as cache_manager_module
-
         if time.monotonic() - self._asset_types_popup_last_closed < 0.25:
             return
 
@@ -3173,10 +3015,8 @@ class ReplacerConfigWindow(QDialog):
                     active_filters.add(item)
                     continue
                 # Reverse lookup the asset type integer from name
-                for tid, name in cache_manager_module.CacheManager.ASSET_TYPES.items():
-                    if name.lower() == item.lower():
-                        active_filters.add(tid)
-                        break
+                if (asset_type := AssetType.from_name(item)) is not None:
+                    active_filters.add(int(asset_type))
 
         # Reuse the existing popup instance and update its current selection.
         popup = self.asset_types_popup
@@ -3211,8 +3051,6 @@ class ReplacerConfigWindow(QDialog):
 
     def _on_asset_types_changed(self, filters: set[int | str]) -> None:
         """Handle asset types selection change."""
-        from fleasion.cache import cache_manager as cache_manager_module
-
         virtual_anim_types = {'R6Animation', 'R15Animation', 'NonPlayerAnimation'}
 
         current_text = self.replace_entry.text().strip()
@@ -3223,14 +3061,8 @@ class ReplacerConfigWindow(QDialog):
             if isinstance(item, int):
                 new_ids.append(item)
             else:
-                is_mapped = False
-                for name in cache_manager_module.CacheManager.ASSET_TYPES.values():
-                    if name.lower() == item.lower():
-                        is_mapped = True
-                        break
-                # Also treat virtual anim type strings as mapped (so they get removed/re-added cleanly)
-                if item in virtual_anim_types:
-                    is_mapped = True
+                # Virtual anim type strings count as mapped, so they get removed and re-added cleanly
+                is_mapped = item in virtual_anim_types or AssetType.from_name(item) is not None
                 if not is_mapped:
                     new_ids.append(item)
 
@@ -3238,8 +3070,8 @@ class ReplacerConfigWindow(QDialog):
         for tid in filters:
             if tid in virtual_anim_types:
                 new_ids.append(tid)
-            elif tid in cache_manager_module.CacheManager.ASSET_TYPES:
-                new_ids.append(cache_manager_module.CacheManager.ASSET_TYPES[tid])
+            elif isinstance(tid, int) and (asset_type := AssetType.of(tid)) is not None:
+                new_ids.append(asset_type.name)
 
         if new_ids:
             self.replace_entry.setText(', '.join(str(i) for i in new_ids).strip(', '))
@@ -3352,7 +3184,7 @@ class ReplacerConfigWindow(QDialog):
             rule['cdn_url'] = cdn_url
         elif mode == 'local':
             local_path = extra.get('local_path', '')
-            if not resolve_local_replacement_path(local_path).is_file():
+            if not self.profiles.resolve_local_path(local_path).is_file():
                 QMessageBox.critical(
                     self,
                     tr('ui.gui.replacer_config.error'),

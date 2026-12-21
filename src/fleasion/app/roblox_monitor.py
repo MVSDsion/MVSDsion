@@ -9,14 +9,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
+from fleasion.config.types import ProxyMode
 from fleasion.localization import tr
-from fleasion.proxy import check_and_patch_running_roblox_ca
+from fleasion.proxy.system.roblox_ca import check_and_patch_running_roblox_ca
 from fleasion.utils import (
     delete_cache,
-    get_icon_path,
     get_roblox_player_exe_path,
     get_roblox_process_identity,
     get_roblox_studio_exe_path,
@@ -25,16 +24,8 @@ from fleasion.utils import (
     log_buffer,
     run_in_thread,
 )
-from fleasion.utils.community_flatpak_replay import (
-    capture_community_flatpak_launches,
-    flatpak_community_scopes,
-    replay_community_flatpak_launch,
-)
-from fleasion.utils.cordial_launch_interceptor import (
-    CordialLaunchInterceptor,
-    cordial_engine_executable,
-)
-from fleasion.utils.linux_clients import (
+from fleasion.utils.linux.client_keys import LinuxClientKey, LinuxClientRuntime, RosemaryProxyStatus
+from fleasion.utils.linux.client_registry import (
     CORDIAL_CLIENT,
     NIGHTCAP_CLIENT,
     LinuxClientInstallation,
@@ -42,8 +33,7 @@ from fleasion.utils.linux_clients import (
     running_sober_players,
     sober_flatpak_session_identity,
 )
-from fleasion.utils.mocktail_launch_interceptor import MocktailLaunchInterceptor
-from fleasion.utils.platform_linux import (
+from fleasion.utils.linux.desktop import (
     get_selected_linux_client_installation,
     is_roblox_running as is_linux_client_running,
     mocktail_proxy_environment,
@@ -52,31 +42,45 @@ from fleasion.utils.platform_linux import (
     selected_linux_client_app_id,
     selected_linux_client_display_name,
 )
-from fleasion.utils.rosemary_launch_interceptor import RosemaryLaunchInterceptor
-from fleasion.utils.sober_launch_replay import (
+from fleasion.utils.linux.launch.cordial_interceptor import (
+    CordialLaunchInterceptor,
+    cordial_engine_executable,
+)
+from fleasion.utils.linux.launch.flatpak_replay import (
+    capture_community_flatpak_launches,
+    flatpak_community_scopes,
+    replay_community_flatpak_launch,
+)
+from fleasion.utils.linux.launch.mocktail_interceptor import MocktailLaunchInterceptor
+from fleasion.utils.linux.launch.rosemary_interceptor import (
+    RosemaryLaunchInterceptor,
+    RosemaryLaunchSnapshot,
+)
+from fleasion.utils.linux.launch.sober_replay import (
     SoberLaunchSnapshot,
     capture_sober_launch,
     replay_sober_launch,
 )
+lazy from fleasion.utils.linux import desktop as platform_linux
 
 if sys.platform == 'darwin':
-    from fleasion.utils.platform_macos import (
+    from fleasion.utils.macos.desktop import (
         MacOSRobloxUriInterceptor as _MacOSRobloxUriInterceptor,
     )
 else:
     _MacOSRobloxUriInterceptor = None
 
 if sys.platform == 'win32':
-    from fleasion.utils import platform_windows as _platform_windows
+    from fleasion.utils.windows import desktop as _platform_windows
 else:
     _platform_windows = None
 
 if TYPE_CHECKING:
-    from fleasion.config import ConfigManager
+    from fleasion.config.app_config import AppConfig
     from fleasion.modifications import ModificationManager
-    from fleasion.proxy.env_lifecycle import EnvProxyLifecycleController
     from fleasion.proxy.master import ProxyMaster
-    from fleasion.utils.platform_macos import (
+    from fleasion.proxy.runtime.env_lifecycle import EnvProxyLifecycleController
+    from fleasion.utils.macos.desktop import (
         MacOSRobloxPlayerLaunch,
         MacOSRobloxUriInterceptor,
     )
@@ -95,13 +99,13 @@ class RobloxExitMonitor(QObject):
 
     def __init__(
         self,
-        config_manager: ConfigManager,
+        app_config: AppConfig,
         proxy_master: ProxyMaster | None = None,
         mod_manager: ModificationManager | None = None,
         env_lifecycle: EnvProxyLifecycleController | None = None,
     ) -> None:
         super().__init__()
-        self.config_manager = config_manager
+        self.app_config = app_config
         self._proxy_master = proxy_master
         self._mod_manager = mod_manager
         self.env_lifecycle = env_lifecycle
@@ -111,6 +115,7 @@ class RobloxExitMonitor(QObject):
         self.was_running = adopted_running
         self._player_was_running = adopted_running
         self._suppress_next_player_exit_cache_delete = False
+        self._windows_cache_exit_pending = False
         self._mocktail_replay_suppress_until = 0.0
         self._sober_replay_suppress_until = 0.0
         self._sober_handoff_until = 0.0
@@ -157,6 +162,7 @@ class RobloxExitMonitor(QObject):
                 is_armed=self._rosemary_uri_interception_armed,
                 proxy_url=proxy_master.roblox_env_proxy_url,
                 proxy_environment=rosemary_proxy_environment,
+                on_unproxied=self._handle_rosemary_unproxied if env_lifecycle is not None else None,
             )
             self._rosemary_launch_interceptor.start()
             self._mocktail_launch_interceptor = MocktailLaunchInterceptor(
@@ -167,13 +173,8 @@ class RobloxExitMonitor(QObject):
                 executable=lambda: (
                     installation.executable
                     if (
-                        (
-                            installation := getattr(
-                                proxy_master, '_active_linux_client_installation', None
-                            )
-                        )
-                        is not None
-                        and installation.client.runtime == 'native'
+                        (installation := proxy_master.linux_client.installation) is not None
+                        and installation.client.runtime is LinuxClientRuntime.NATIVE
                     )
                     else None
                 ),
@@ -186,14 +187,9 @@ class RobloxExitMonitor(QObject):
                 executable=lambda: cordial_engine_executable(
                     installation.executable
                     if (
-                        (
-                            installation := getattr(
-                                proxy_master, '_active_linux_client_installation', None
-                            )
-                        )
-                        is not None
-                        and installation.key == 'cordial'
-                        and installation.client.runtime == 'native'
+                        (installation := proxy_master.linux_client.installation) is not None
+                        and installation.key is LinuxClientKey.CORDIAL
+                        and installation.client.runtime is LinuxClientRuntime.NATIVE
                     )
                     else None
                 ),
@@ -204,8 +200,8 @@ class RobloxExitMonitor(QObject):
             sys.platform == 'darwin'
             and env_lifecycle is not None
             and proxy_master is not None
-            and config_manager.proxy_mode == 'env'
-            and config_manager.proxy_features_enabled
+            and app_config.settings.proxy_mode is ProxyMode.ENV
+            and app_config.settings.proxy_features_enabled
         )
         if (
             macos_env_proxy_enabled
@@ -259,12 +255,24 @@ class RobloxExitMonitor(QObject):
         master = self._proxy_master
         if (
             master is None
-            or self.config_manager.proxy_mode != 'env'
-            or not self.config_manager.proxy_features_enabled
-            or getattr(master, '_active_linux_client_key', None) != 'rosemary'
+            or self.app_config.settings.proxy_mode is not ProxyMode.ENV
+            or not self.app_config.settings.proxy_features_enabled
+            or master.linux_client.key is not LinuxClientKey.ROSEMARY
         ):
             return False
         return master.wait_for_env_proxy_ready(timeout=0.0)
+
+    def _handle_rosemary_unproxied(self, snapshot: RosemaryLaunchSnapshot) -> bool:
+        """Serialize fast Rosemary interception with the ordinary Player lifecycle."""
+        lifecycle = self.env_lifecycle
+        if lifecycle is None or not self._rosemary_uri_interception_armed():
+            return False
+        selected = get_selected_linux_client_installation()
+        if selected is None or selected.app_bundle != snapshot.session.bundle:
+            return False
+        return lifecycle.handle_adopted_player_launch(
+            snapshot.session.bundle / 'Contents/MacOS/RobloxPlayer'
+        )
 
     def _note_mocktail_replay(self) -> None:
         """Skip automatic cache deletion during deliberate Player replacement."""
@@ -274,11 +282,11 @@ class RobloxExitMonitor(QObject):
         master = self._proxy_master
         return bool(
             master is not None
-            and self.config_manager.proxy_mode == 'env'
-            and self.config_manager.proxy_features_enabled
-            and getattr(master, '_active_linux_client_key', None) in {'mocktail', 'nightcap'}
+            and self.app_config.settings.proxy_mode is ProxyMode.ENV
+            and self.app_config.settings.proxy_features_enabled
+            and master.linux_client.key in {LinuxClientKey.MOCKTAIL, LinuxClientKey.NIGHTCAP}
             and (installation := get_selected_linux_client_installation()) is not None
-            and installation.client.runtime == 'native'
+            and installation.client.runtime is LinuxClientRuntime.NATIVE
             and master.wait_for_env_proxy_ready(timeout=0.0)
         )
 
@@ -286,11 +294,11 @@ class RobloxExitMonitor(QObject):
         master = self._proxy_master
         return bool(
             master is not None
-            and self.config_manager.proxy_mode == 'env'
-            and self.config_manager.proxy_features_enabled
-            and getattr(master, '_active_linux_client_key', None) == 'cordial'
+            and self.app_config.settings.proxy_mode is ProxyMode.ENV
+            and self.app_config.settings.proxy_features_enabled
+            and master.linux_client.key is LinuxClientKey.CORDIAL
             and (installation := get_selected_linux_client_installation()) is not None
-            and installation.client.runtime == 'native'
+            and installation.client.runtime is LinuxClientRuntime.NATIVE
             and master.wait_for_env_proxy_ready(timeout=0.0)
         )
 
@@ -298,12 +306,12 @@ class RobloxExitMonitor(QObject):
         """Return whether it is safe to stop and replay a browser URI launch."""
         if sys.platform != 'darwin' or self._proxy_master is None or self.env_lifecycle is None:
             return False
-        if self.config_manager.macos_rosemary_enabled:
+        if self.app_config.settings.macos_rosemary_enabled:
             # Browser/deeplink replay is not implemented for pinned Rosemary.
             return False
         if (
-            self.config_manager.proxy_mode != 'env'
-            or not self.config_manager.proxy_features_enabled
+            self.app_config.settings.proxy_mode is not ProxyMode.ENV
+            or not self.app_config.settings.proxy_features_enabled
             or self.env_lifecycle.owns_player
             or self.env_lifecycle.operation_in_progress
         ):
@@ -386,21 +394,20 @@ class RobloxExitMonitor(QObject):
             exe_path = Path(selected_linux_client_app_id())
             if self._mod_manager is not None:
                 self._mod_manager.refresh_roblox_dirs(reapply_if_changed=True)
-            proxy_features_enabled = self.config_manager.proxy_features_enabled
+            proxy_features_enabled = self.app_config.settings.proxy_features_enabled
             if (
-                self.config_manager.proxy_mode == 'env'
+                self.app_config.settings.proxy_mode is ProxyMode.ENV
                 and self._proxy_master is not None
                 and proxy_features_enabled
             ):
                 if self.env_lifecycle is not None:
                     selected = get_selected_linux_client_installation()
                     if selected is not None and getattr(selected, 'stud_managed', False):
-                        from fleasion.utils.platform_linux import (  # ruff: ignore[import-outside-top-level]
-                            running_rosemary_proxy_status,
-                        )
-
                         url = self._proxy_master.roblox_env_proxy_url()
-                        if running_rosemary_proxy_status(url) != 'configured':
+                        if (
+                            platform_linux.running_rosemary_proxy_status(url)
+                            is not RosemaryProxyStatus.CONFIGURED
+                        ):
                             if time.monotonic() >= self._stud_relaunch_suppress_until:
                                 self._stud_relaunch_suppress_until = time.monotonic() + 20.0
                                 self._suppress_next_player_exit_cache_delete = True
@@ -420,7 +427,7 @@ class RobloxExitMonitor(QObject):
                     else:
                         run_in_thread(self.env_lifecycle.handle_adopted_player_launch)(exe_path)
             elif self._proxy_master is not None and proxy_features_enabled:
-                run_in_thread(self._proxy_master.refresh_and_restart_roblox)(exe_path)
+                run_in_thread(self._proxy_master.ca_guard.refresh_and_restart)(exe_path)
             elif self._proxy_master is None and proxy_features_enabled:
                 run_in_thread(check_and_patch_running_roblox_ca)(exe_path)
             elif not proxy_features_enabled:
@@ -439,12 +446,12 @@ class RobloxExitMonitor(QObject):
                     if exe_path is not None:
                         break
             if exe_path is not None:
-                proxy_features_enabled = self.config_manager.proxy_features_enabled
+                proxy_features_enabled = self.app_config.settings.proxy_features_enabled
                 if self._mod_manager is not None:
                     self._mod_manager.refresh_roblox_dirs(reapply_if_changed=True)
                 if (
                     sys.platform == 'win32'
-                    and self.config_manager.proxy_mode == 'env'
+                    and self.app_config.settings.proxy_mode is ProxyMode.ENV
                     and self._proxy_master is not None
                     and proxy_features_enabled
                 ):
@@ -467,7 +474,6 @@ class RobloxExitMonitor(QObject):
                                 'Xbox/GDK Env Proxy package activation supplied the '
                                 'initial Player; handing it to Env Proxy lifecycle monitoring',
                             )
-                            self._suppress_next_player_exit_cache_delete = True
                             run_in_thread(self.env_lifecycle.handle_adopted_player_launch)(exe_path)
                         else:
                             log_buffer.log(
@@ -475,27 +481,17 @@ class RobloxExitMonitor(QObject):
                                 'Xbox/GDK Env Proxy package activation is unavailable; '
                                 'leaving the initial package Player untouched',
                             )
-                            self._suppress_next_player_exit_cache_delete = False
                     elif platform_windows.is_env_proxy_relaunched_player_running():
                         log_buffer.log(
                             'Launcher',
                             'Roblox Env Proxy Player already running; skipping duplicate launch handling',
                         )
-                        self._suppress_next_player_exit_cache_delete = False
-                    else:
-                        self._suppress_next_player_exit_cache_delete = True
-
-                        def _handle_env_proxy_player_launch() -> None:
-                            lifecycle = self.env_lifecycle
-                            started = bool(
-                                lifecycle is not None and lifecycle.handle_player_launch(exe_path)
-                            )
-                            if not started:
-                                self._suppress_next_player_exit_cache_delete = False
-
-                        run_in_thread(_handle_env_proxy_player_launch)()
+                    elif self.env_lifecycle is not None:
+                        # The lifecycle's bounded relaunch window classifies sampled exits
+                        # An unsampled handoff must not suppress the next genuine exit
+                        run_in_thread(self.env_lifecycle.handle_player_launch)(exe_path)
                 elif (
-                    self.config_manager.proxy_mode == 'env'
+                    self.app_config.settings.proxy_mode is ProxyMode.ENV
                     and self._proxy_master is not None
                     and proxy_features_enabled
                 ):
@@ -505,7 +501,7 @@ class RobloxExitMonitor(QObject):
                         else:
                             run_in_thread(self.env_lifecycle.handle_player_launch)(exe_path)
                 elif self._proxy_master is not None and proxy_features_enabled:
-                    run_in_thread(self._proxy_master.refresh_and_restart_roblox)(exe_path)
+                    run_in_thread(self._proxy_master.ca_guard.refresh_and_restart)(exe_path)
                 elif self._proxy_master is None and proxy_features_enabled:
                     run_in_thread(check_and_patch_running_roblox_ca)(exe_path)
                 elif not proxy_features_enabled:
@@ -528,7 +524,7 @@ class RobloxExitMonitor(QObject):
             return False
 
         pending_sober: SoberLaunchSnapshot | None = None
-        if selected.key == 'sober':
+        if selected.key is LinuxClientKey.SOBER:
             pending_sober = capture_sober_launch()
             if pending_sober is not None and (
                 pending_sober.scope == self._sober_preexisting_scope
@@ -538,17 +534,17 @@ class RobloxExitMonitor(QObject):
                 pending_sober = None
 
         replay_needed = bool(
-            selected.key == 'sober'
+            selected.key is LinuxClientKey.SOBER
             and pending_sober is not None
-            and not getattr(proxy, '_hosts_sober_native_keylog_active', False)
+            and not proxy.linux_client.hosts_keylog_active
         )
         if not proxy.switch_linux_hosts_splice_client(selected, replay_sober=replay_needed):
             return False
-        if selected.key == 'sober':
+        if selected.key is LinuxClientKey.SOBER:
             if (
                 replay_needed
                 and pending_sober is not None
-                and getattr(proxy, '_hosts_sober_native_keylog_active', False)
+                and proxy.linux_client.hosts_keylog_active
             ):
                 # A live Flatpak cannot inherit the new SSLKEYLOGFILE override.
                 # Replay only its verified generation after the backend is ready.
@@ -560,7 +556,7 @@ class RobloxExitMonitor(QObject):
                     self.was_running = False
                     self._linux_auto_observed_running = None
                     return False
-            if not getattr(proxy, '_hosts_sober_native_keylog_active', False):
+            if not proxy.linux_client.hosts_keylog_active:
                 log_buffer.log(
                     'Launcher',
                     'Auto Hosts now targets Sober; the already-running instance cannot '
@@ -582,17 +578,17 @@ class RobloxExitMonitor(QObject):
         ):
             return True
         if (
-            getattr(self.config_manager, 'linux_client', 'auto') != 'auto'
-            or self.config_manager.proxy_mode not in {'env', 'hosts'}
-            or not self.config_manager.proxy_features_enabled
+            self.app_config.settings.linux_client != 'auto'
+            or self.app_config.settings.proxy_mode not in ProxyMode
+            or not self.app_config.settings.proxy_features_enabled
         ):
             return True
         selected = get_selected_linux_client_installation()
         if selected is None:
             return True
         if (
-            selected.key != 'sober'
-            and getattr(proxy, '_active_linux_client_key', None) == 'sober'
+            selected.key is not LinuxClientKey.SOBER
+            and proxy.linux_client.key is LinuxClientKey.SOBER
             and time.monotonic() < self._sober_handoff_until
         ):
             # The replacement Flatpak launcher has not appeared yet
@@ -602,31 +598,31 @@ class RobloxExitMonitor(QObject):
         if (
             handoff is not None
             and selected.key != handoff[0]
-            and getattr(proxy, '_active_linux_client_key', None) == handoff[0]
+            and proxy.linux_client.key == handoff[0]
             and time.monotonic() < handoff[1]
         ):
             # The newly replayed Flatpak is not visible yet; retain its proxy
             return False
         self._linux_auto_observed_running = is_linux_client_running(selected)
-        if selected.key == 'sober' and self._linux_auto_observed_running:
+        if selected.key is LinuxClientKey.SOBER and self._linux_auto_observed_running:
             self._sober_handoff_until = 0.0
         if handoff is not None and selected.key == handoff[0] and self._linux_auto_observed_running:
             self._community_handoff = None
         if not self._linux_auto_observed_running:
             if (
-                self.config_manager.proxy_mode == 'hosts'
-                and selected.key == getattr(proxy, '_active_linux_client_key', None) == 'sober'
-                and not getattr(proxy, '_hosts_sober_native_keylog_active', False)
+                self.app_config.settings.proxy_mode is ProxyMode.HOSTS
+                and selected.key == proxy.linux_client.key is LinuxClientKey.SOBER
+                and not proxy.linux_client.hosts_keylog_active
             ):
                 # A preexisting Sober couldn't inherit the override while
                 # running. Arm it now for the NEXT Sober launch.
                 proxy.arm_linux_hosts_sober_keylog_if_idle()
             return True
-        if selected.key == getattr(proxy, '_active_linux_client_key', None):
+        if selected.key == proxy.linux_client.key:
             if (
-                self.config_manager.proxy_mode == 'hosts'
-                and selected.key == 'sober'
-                and not getattr(proxy, '_hosts_sober_native_keylog_active', False)
+                self.app_config.settings.proxy_mode is ProxyMode.HOSTS
+                and selected.key is LinuxClientKey.SOBER
+                and not proxy.linux_client.hosts_keylog_active
                 and not self._sober_preexisting_ambiguous
             ):
                 candidate = capture_sober_launch()
@@ -636,12 +632,12 @@ class RobloxExitMonitor(QObject):
                     # it becomes available, without changing backend again.
                     return self._sync_linux_auto_hosts_client(selected)
             return True
-        if self.config_manager.proxy_mode == 'hosts':
+        if self.app_config.settings.proxy_mode is ProxyMode.HOSTS:
             return self._sync_linux_auto_hosts_client(selected)
         # Capture one-time launch arguments before reconfiguring the proxy
         # Flatpak overrides only affect a process started after they are armed
         pending_sober: SoberLaunchSnapshot | None = None
-        if selected.key == 'sober':
+        if selected.key is LinuxClientKey.SOBER:
             pending_sober = capture_sober_launch()
             if pending_sober is not None and (
                 pending_sober.scope == self._sober_preexisting_scope
@@ -650,8 +646,8 @@ class RobloxExitMonitor(QObject):
                 pending_sober = None
         pending_community = ()
         if (
-            selected.key in {'nightcap', 'cordial'}
-            and selected.client.runtime == 'flatpak'
+            selected.key in {LinuxClientKey.NIGHTCAP, LinuxClientKey.CORDIAL}
+            and selected.client.runtime is LinuxClientRuntime.FLATPAK
             and callable(getattr(proxy, 'roblox_env_proxy_url', None))
         ):
             preexisting = self._community_preexisting_scopes.get(selected.key, frozenset())
@@ -669,7 +665,7 @@ class RobloxExitMonitor(QObject):
         if lifecycle is not None and lifecycle.operation_in_progress:
             return False
 
-        previous = getattr(proxy, '_active_linux_client_key', None)
+        previous = proxy.linux_client.key
         log_buffer.log(
             'Launcher',
             f'Auto detected {selected.display_name} while Env Proxy targeted '
@@ -681,7 +677,7 @@ class RobloxExitMonitor(QObject):
         proxy.start()
         if (
             not proxy.wait_for_env_proxy_ready(timeout=15.0)
-            or getattr(proxy, '_active_linux_client_key', None) != selected.key
+            or proxy.linux_client.key != selected.key
         ):
             log_buffer.log(
                 'Launcher',
@@ -691,8 +687,8 @@ class RobloxExitMonitor(QObject):
 
         if (
             pending_sober is not None
-            and getattr(proxy, '_sober_env_proxy_override_active', False)
-            and getattr(proxy, '_active_linux_client_key', None) == 'sober'
+            and proxy.linux_client.sober_env_proxy_override_active
+            and proxy.linux_client.key is LinuxClientKey.SOBER
         ):
             # Prevent an intentional handoff from triggering automatic cache cleanup
             self._sober_replay_suppress_until = time.monotonic() + 5.0
@@ -707,8 +703,8 @@ class RobloxExitMonitor(QObject):
 
         if (
             pending_community
-            and getattr(proxy, '_linux_env_proxy_override_client_key', None) == selected.key
-            and getattr(proxy, '_active_linux_client_key', None) == selected.key
+            and proxy.linux_client.env_proxy_override_key == selected.key
+            and proxy.linux_client.key == selected.key
         ):
             replayed = False
             for snapshot in pending_community:
@@ -728,19 +724,19 @@ class RobloxExitMonitor(QObject):
 
         # Stud must be restarted through its own launcher, even when Auto
         # switches to Stud after an unrelated client was previously selected
-        if getattr(selected, 'stud_managed', False) and lifecycle is not None:
-            from fleasion.utils.platform_linux import (  # ruff: ignore[import-outside-top-level]
-                running_rosemary_proxy_status,
-            )
-
-            if running_rosemary_proxy_status(proxy.roblox_env_proxy_url()) != 'configured':
-                if time.monotonic() >= self._stud_relaunch_suppress_until:
-                    self._stud_relaunch_suppress_until = time.monotonic() + 20.0
-                    self._suppress_next_player_exit_cache_delete = True
-                    self._player_was_running = True
-                    self.was_running = True
-                    run_in_thread(lifecycle.handle_player_launch)(get_roblox_player_exe_path())
-                return False
+        if (
+            getattr(selected, 'stud_managed', False)
+            and lifecycle is not None
+            and platform_linux.running_rosemary_proxy_status(proxy.roblox_env_proxy_url())
+            is not RosemaryProxyStatus.CONFIGURED
+        ):
+            if time.monotonic() >= self._stud_relaunch_suppress_until:
+                self._stud_relaunch_suppress_until = time.monotonic() + 20.0
+                self._suppress_next_player_exit_cache_delete = True
+                self._player_was_running = True
+                self.was_running = True
+                run_in_thread(lifecycle.handle_player_launch)(get_roblox_player_exe_path())
+            return False
 
         # A preexisting process cannot inherit a newly armed Flatpak override
         # Do not claim ownership unless the replacement was successfully launched
@@ -753,6 +749,9 @@ class RobloxExitMonitor(QObject):
             proxy.set_roblox_player_running(player_running)
         if self._mod_manager is not None:
             self._mod_manager.refresh_roblox_dirs(reapply_if_changed=True)
+        if selected.key is LinuxClientKey.ROSEMARY and lifecycle is not None:
+            run_in_thread(lifecycle.handle_adopted_player_launch)(get_roblox_player_exe_path())
+            return True
         log_buffer.log(
             'Launcher',
             f'Auto Env Proxy now targets {selected.display_name}; relaunch an '
@@ -765,6 +764,13 @@ class RobloxExitMonitor(QObject):
         self._linux_auto_observed_running = None
         if not self._sync_linux_auto_proxy_client():
             return
+        # Sample lifecycle completion before checking Player liveness so a handoff
+        # cannot finish between a down sample and the completion check
+        pending_windows_exit_ready = (
+            self._windows_cache_exit_pending
+            and self.env_lifecycle is not None
+            and not self.env_lifecycle.operation_in_progress
+        )
         # Reuse the Auto detection from this tick instead of rescanning /proc
         is_running = (
             self._linux_auto_observed_running
@@ -792,9 +798,21 @@ class RobloxExitMonitor(QObject):
         self._player_was_running = is_running
 
         # Roblox Player: auto cache deletion on exit
-        if self.config_manager.auto_delete_cache_on_exit:
-            if self.was_running and not is_running:
-                if (
+        if self.app_config.settings.auto_delete_cache_on_exit:
+            if is_running:
+                self._windows_cache_exit_pending = False
+            elif pending_windows_exit_ready:
+                # No replacement survived the completed handoff
+                self._windows_cache_exit_pending = False
+                if self.env_lifecycle is not None:
+                    self.env_lifecycle.note_unexpected_player_exit()
+                log_buffer.log('Cache', 'Roblox remained closed after relaunch; deleting cache...')
+                run_in_thread(self._delete_cache_background)()
+            elif self.was_running and not is_running:
+                if sys.platform == 'win32' and intentional_player_exit:
+                    self._windows_cache_exit_pending = True
+                    log_buffer.log('Cache', 'Waiting for Roblox relaunch before clearing cache')
+                elif (
                     intentional_player_exit
                     or self._suppress_next_player_exit_cache_delete
                     or time.monotonic() < self._mocktail_replay_suppress_until
@@ -812,12 +830,13 @@ class RobloxExitMonitor(QObject):
             self.was_running = is_running
         else:
             self.was_running = False
+            self._windows_cache_exit_pending = False
 
         # Roblox Studio: Env Proxy deliberately leaves Studio untouched
         studio_running = is_studio_running()
 
         if not self._studio_was_running and studio_running:
-            env_proxy_mode = self.config_manager.proxy_mode == 'env'
+            env_proxy_mode = self.app_config.settings.proxy_mode is ProxyMode.ENV
             if env_proxy_mode:
                 log_buffer.log(
                     'Launcher',
@@ -836,7 +855,7 @@ class RobloxExitMonitor(QObject):
             if (
                 not env_proxy_mode
                 and studio_exe_path is not None
-                and self.config_manager.proxy_features_enabled
+                and self.app_config.settings.proxy_features_enabled
             ):
                 if sys.platform == 'darwin':
                     log_buffer.log(
@@ -900,9 +919,6 @@ class RobloxExitMonitor(QObject):
         btn_layout.addWidget(ok_btn)
         layout.addLayout(btn_layout)
 
-        if icon_path := get_icon_path():
-            dialog.setWindowIcon(QIcon(str(icon_path)))
-
         ok_btn.clicked.connect(dialog.accept)
 
         def _suppress() -> None:
@@ -918,6 +934,9 @@ class RobloxExitMonitor(QObject):
             # A short Sober launcher-to-engine handoff is not a real logout
             # The automatic path must never terminate a newly launched client
             time.sleep(1.5)
+            messages = delete_cache(terminate_running=False)
+        elif sys.platform == 'win32':
+            # A new Player may have started since the monitor sampled the exit
             messages = delete_cache(terminate_running=False)
         else:
             messages = delete_cache()

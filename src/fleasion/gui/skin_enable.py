@@ -26,11 +26,12 @@ def choose_default(
     _name: str,
     options: tuple[DefaultSkin, ...],
     current: DefaultSkin | None = None,
+    on_pick_live: object = None,
 ) -> DefaultSkin | None:
     """Ask which original skin is replaced (in-window picker); ``None`` = cancelled."""
     from .default_picker import pick_default
 
-    return pick_default(parent, service, options, current)
+    return pick_default(parent, service, options, current, on_pick_live)
 
 
 def handle_conflicts(
@@ -130,6 +131,8 @@ def pick_skin_default(parent: QWidget, service: MVSDsionService, block: SkinBloc
     options = service.skin_default_options(block)
     if len(options) < 2:
         return
-    default = choose_default(parent, service, block.name, options, service.skin_default(block))
-    if default is not None:
-        change_skin_default(parent, service, block, default)
+    # The picker stays open; each pick is applied live
+    choose_default(
+        parent, service, block.name, options, service.skin_default(block),
+        on_pick_live=lambda default: change_skin_default(parent, service, block, default),
+    )

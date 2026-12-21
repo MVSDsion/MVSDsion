@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import argparse
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
+
+from fleasion.config.types import ProxyDebugMode, ProxyMode
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-
-type ProxyDebugMode = Literal['a', 'b', 'c', 'd', 'e', 'full']
 
 
 class ApplicationArguments(argparse.Namespace):
@@ -26,6 +25,7 @@ class ApplicationArguments(argparse.Namespace):
     mvsdsion_requesting_user_sid: str | None
     repair_autostart: bool
     disable_autostart: bool
+    autostart_proxy_mode: ProxyMode | None
     repair_roblox_permissions: bool
     repair_firewall: bool
     cleanup_hosts: bool
@@ -60,13 +60,17 @@ def parse_application_args(arguments: Sequence[str] | None = None) -> Applicatio
     )
     parser.add_argument(
         '--proxy-debug-mode',
-        choices=['a', 'b', 'c', 'd', 'e', 'full'],
+        type=ProxyDebugMode,
+        choices=list(ProxyDebugMode),
         help=argparse.SUPPRESS,
     )
     parser.add_argument('--mvsdsion-user-localappdata', help=argparse.SUPPRESS)
     parser.add_argument('--mvsdsion-requesting-user-sid', help=argparse.SUPPRESS)
     parser.add_argument('--repair-autostart', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--disable-autostart', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument(
+        '--autostart-proxy-mode', type=ProxyMode, choices=list(ProxyMode), help=argparse.SUPPRESS
+    )
     parser.add_argument('--repair-roblox-permissions', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--repair-firewall', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--cleanup-hosts', action='store_true', help=argparse.SUPPRESS)

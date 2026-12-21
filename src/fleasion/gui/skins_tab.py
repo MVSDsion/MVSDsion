@@ -121,10 +121,14 @@ class SkinsTab(ThemedScrollPage):
 
     # Overlays (full view, color editor) eased in over the cards
 
-    def _open_overlay(self, panel: QWidget) -> None:
+    def _overlay_busy(self) -> bool:
+        """One full view / color studio at a time: repeated clicks while one is open are ignored."""
+        from shiboken6 import isValid
+
         old = getattr(self, '_detail', None)
-        if old is not None:
-            old.close_panel()  # type: ignore[attr-defined]
+        return old is not None and isValid(old)
+
+    def _open_overlay(self, panel: QWidget) -> None:
         self._detail = panel
         panel.destroyed.connect(lambda *_args, p=panel: self._overlay_closed(p))  # pyright: ignore[reportUnknownMemberType]
         panel.open_panel()  # type: ignore[attr-defined]
@@ -137,6 +141,8 @@ class SkinsTab(ThemedScrollPage):
     def show_details(self, block: SkinBlock) -> None:
         from .skin_detail import SkinDetailPanel
 
+        if self._overlay_busy():
+            return
         panel = SkinDetailPanel(self, self.service, block)
         panel.source_card = self._cards.get(block.key)  # it grows out of this card
         self._open_overlay(panel)
@@ -144,6 +150,8 @@ class SkinsTab(ThemedScrollPage):
     def show_studio(self, studio: CategoryInfo) -> None:
         from .studio_panel import StudioPanel
 
+        if self._overlay_busy():
+            return
         panel = StudioPanel(self, self.service, studio)
         panel.source_card = self._studio_cards.get(studio.name)  # it grows out of this card
         self._open_overlay(panel)

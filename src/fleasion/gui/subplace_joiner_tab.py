@@ -12,7 +12,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, NotRequired, Protocol, TypedDict, cast, override
 from urllib.parse import urlparse
 
-import requests
 from dateutil import parser as _dateutil_parser
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QImage, QPalette, QPixmap
@@ -35,21 +34,27 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+lazy import requests
 
+from fleasion.gui.page_margins import PageMargins
 from fleasion.localization import tr, tr_count
-from fleasion.utils.json_types import require_object_dict
+from fleasion.utils.desktop import is_roblox_running, launch_as_standard_user
+from fleasion.utils.formats.json_types import require_object_dict
 from fleasion.utils.logging import log_buffer
 from fleasion.utils.paths import CONFIG_DIR
-from fleasion.utils.roblox_auth import (
+from fleasion.utils.roblox.auth import (
     get_roblosecurity as _get_roblosecurity,
     wait_for_roblosecurity as _wait_for_roblosecurity,
 )
-from fleasion.utils.verified_direct_https import VerifiedDirectHTTPSAdapter
-from fleasion.utils.windows import launch_as_standard_user
-from fleasion.widgets.spacing import CONTROL_HEIGHT, GAP, PANEL_MARGINS
+from fleasion.widgets.card import Card
+from fleasion.widgets.spacing import CONTROL_HEIGHT, GAP, PANEL_MARGINS, panel_page_margins
 from fleasion.widgets.tab_footer import TabFooter
+from fleasion.widgets.text import style_text
+lazy from fleasion.gui.delete_cache import ClearCacheButton
+lazy from fleasion.utils.net.verified_direct_https import VerifiedDirectHTTPSAdapter
 
-from .prejsons_dialog import (
+lazy from . import macos_rosemary_launch, rando_stuff_tab
+lazy from .prejsons_dialog import (
     THUMB_HEIGHT,
     THUMB_WIDTH,
     make_rounded_pixmap,
@@ -64,7 +69,7 @@ if TYPE_CHECKING:
     from PySide6.QtGui import QAction, QMouseEvent, QResizeEvent, QShowEvent
     from PySide6.QtWidgets import QLayoutItem
 
-    from fleasion.proxy.server import ProxyFlow
+    from fleasion.proxy.flow import ProxyFlow
 
 
 type _MainCallback = Callable[[], object]
@@ -127,14 +132,6 @@ class _RandoTab(Protocol):
     def close_singleton_event(self) -> None: ...
 
     def selected_launch_account_cookie(self) -> str | None: ...
-
-
-class SubplaceJoinerConfig(Protocol):
-    @property
-    def proxy_mode(self) -> str: ...
-
-    @property
-    def proxy_features_enabled(self) -> bool: ...
 
 
 class _ProxyMaster(Protocol):
@@ -293,7 +290,7 @@ class _JobIdEdit(QLineEdit):
         super().__init__(parent)
         self.setPlaceholderText(tr('ui.gui.subplace_joiner_tab.jobid_optional'))
         self.setMinimumHeight(CONTROL_HEIGHT)
-        self.setStyleSheet('font-size: 9pt;')
+        style_text(self, point_size=9)
 
     def get_job_id(self) -> str:
         return self.text().strip()
@@ -309,7 +306,7 @@ class _CopyPlaceIdLabel(QLabel):
         super().__init__(tr('subplace.copy_id'), parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(12)
-        self.setStyleSheet('color: palette(placeholder-text); font-size: 7pt;')
+        style_text(self, tone='muted', point_size=7)
         self.setToolTip(tr('ui.gui.subplace_joiner_tab.copy_subplace_id'))
 
     @override
@@ -360,51 +357,20 @@ class _PlaceIdButton(QPushButton):
             self._relabel_timer.start(0)
 
 
-class SubplaceGameCard(QFrame):
+class SubplaceGameCard(Card):
     """A constant-size subplace card in every theme and viewport width."""
-
-    def _apply_style(self) -> None:
-        window_color = QApplication.palette().color(QPalette.ColorRole.Window)
-        variant = (
-            'Glass'
-            if window_color.alpha() == 0
-            else 'Dark'
-            if window_color.lightness() < 128
-            else 'Light'
-        )
-        if variant == self._style_variant:
-            return
-        self._style_variant = variant
-        if variant == 'Glass':
-            # The global Glass QSS owns the card surface and hover state
-            self.setStyleSheet('')
-            return
-        dark = QApplication.palette().color(QPalette.ColorRole.Window).lightness() < 128
-        border = 'rgba(255,255,255,0.22)' if dark else 'rgba(0,0,0,0.18)'
-        bg = 'rgba(255,255,255,0.04)' if dark else 'rgba(0,0,0,0.03)'
-        hover = 'rgba(255,255,255,0.09)' if dark else 'rgba(0,0,0,0.06)'
-        self.setStyleSheet(
-            f'QFrame#SubplaceGameCard {{ border: 1px solid {border}; background: {bg}; }}'
-            f'QFrame#SubplaceGameCard:hover {{ background: {hover}; }}'
-        )
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._restyle_timer = QTimer(self)
-        self._restyle_timer.setSingleShot(True)
-        self._restyle_timer.timeout.connect(self._apply_style)
         self.place_id: int | None = None
         self.is_root: bool = False
         self.created_iso: str | None = None
         self.updated_iso: str | None = None
-        self._style_variant: str | None = None
 
         self.setObjectName('SubplaceGameCard')
-        self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setFixedSize(_SUBPLACE_CARD_W, _SUBPLACE_CARD_H)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._setup_ui()
-        self._apply_style()
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout()
@@ -431,11 +397,11 @@ class SubplaceGameCard(QFrame):
         layout.addWidget(self.name_label)
 
         self.created_label = QLabel('')
-        self.created_label.setStyleSheet('color: palette(placeholder-text); font-size: 8pt;')
+        style_text(self.created_label, tone='muted', point_size=8)
         layout.addWidget(self.created_label)
 
         self.updated_label = QLabel('')
-        self.updated_label.setStyleSheet('color: palette(placeholder-text); font-size: 8pt;')
+        style_text(self.updated_label, tone='muted', point_size=8)
         layout.addWidget(self.updated_label)
 
         self.copy_id_label = _CopyPlaceIdLabel(self)
@@ -463,12 +429,6 @@ class SubplaceGameCard(QFrame):
 
         layout.addLayout(btn_row)
         self.setLayout(layout)
-
-    @override
-    def changeEvent(self, event: QEvent) -> None:
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.StyleChange:
-            self._restyle_timer.start(0)
 
     def set_data(self, name: str, created: str = '', updated: str = '') -> None:
         self.name_label.setText(name)
@@ -775,14 +735,12 @@ class SubplaceJoinerTab(QWidget):
         self,
         parent: QWidget | None = None,
         rando_tab: _RandoTab | None = None,
-        config_manager: SubplaceJoinerConfig | None = None,
         proxy_master: _ProxyMaster | None = None,
         *,
         defer_setup: bool = False,
     ) -> None:
         super().__init__(parent)
         self._rando_tab = rando_tab
-        self._config_manager = config_manager
         self._proxy_master = proxy_master
         self._qt_destroyed = False
         self.destroyed.connect(self._on_qt_destroyed)
@@ -804,6 +762,11 @@ class SubplaceJoinerTab(QWidget):
         self._resize_timer.setSingleShot(True)
         self._resize_timer.timeout.connect(self._on_resize_settled)
         self._last_cols = 0
+
+        # Set once the results grid exists. A deferred build runs in steps, and
+        # QWidget.render elsewhere in the window delivers this tab's pending
+        # resize to it before then, even while it is hidden
+        self._ui_ready = False
 
         if not defer_setup:
             for _ in self.build_ui():
@@ -877,7 +840,7 @@ class SubplaceJoinerTab(QWidget):
 
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(*PANEL_MARGINS)
+        PageMargins(content_layout, panel_page_margins)
         content_layout.setSpacing(GAP)
         root.addWidget(content, 1)
 
@@ -1010,20 +973,15 @@ class SubplaceJoinerTab(QWidget):
         footer_widget.setObjectName('SubplaceFooter')
         footer_layout = footer_widget.content_layout
         self._selected_label = QLabel(tr('ui.gui.subplace_joiner_tab.selected_none'))
-        self._selected_label.setStyleSheet('color: palette(placeholder-text); font-size: 9pt;')
+        style_text(self._selected_label, tone='muted', point_size=9)
         footer_layout.addWidget(self._selected_label)
         footer_layout.addStretch()
-        clear_cache_btn = QPushButton(tr('ui.gui.subplace_joiner_tab.clear_cache'))
+        clear_cache_btn = ClearCacheButton()
         clear_cache_btn.setObjectName('SubplaceClearCacheButton')
-        clear_cache_btn.clicked.connect(self._clear_roblox_cache)
         footer_layout.addWidget(clear_cache_btn)
         root.addWidget(footer_widget)
 
-    def _clear_roblox_cache(self) -> None:
-        from fleasion.gui.delete_cache import DeleteCacheWindow
-
-        window = DeleteCacheWindow()
-        window.show()
+        self._ui_ready = True
 
     # Settings persistence
 
@@ -1863,7 +1821,10 @@ class SubplaceJoinerTab(QWidget):
     @override
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
-        self._resize_timer.start(60)
+
+        # Nothing to lay out before the results grid is built
+        if self._ui_ready:
+            self._resize_timer.start(60)
 
     @override
     def showEvent(self, event: QShowEvent) -> None:
@@ -1926,63 +1887,57 @@ class SubplaceJoinerTab(QWidget):
             self._rando_tab is not None
             and self._rando_tab.is_multi_instance_enabled()
             and self._rando_tab.account_switched
-        ):
-            from fleasion.utils.windows import is_roblox_running
+        ) and is_roblox_running():
+            log_buffer.log(
+                'subplace',
+                'Account switched + multi-instance on — launching new Roblox instance then joining',
+            )
+            self._rando_tab.close_singleton_event()
+            self.joining_place = True
 
-            if is_roblox_running():
-                log_buffer.log(
-                    'subplace',
-                    'Account switched + multi-instance on — launching new Roblox instance then joining',
-                )
-                self._rando_tab.close_singleton_event()
-                self.joining_place = True
-
-                def _launch_with_uri(
-                    place_id: int | str = place_id, cookie: str | None = cookie
-                ) -> None:
-                    from .rando_stuff_tab import get_auth_ticket
-
-                    ticket = get_auth_ticket(cookie) if cookie else None
-                    if not ticket:
-                        log_buffer.log(
-                            'subplace',
-                            'Failed to get auth ticket for multi-instance join',
-                        )
-                        return
-                    from .rando_stuff_tab import build_auth_ticket_place_uri
-
-                    roblox_player_uri = build_auth_ticket_place_uri(
-                        ticket, str(place_id), job_id=job_id
-                    )
+            def _launch_with_uri(
+                place_id: int | str = place_id, cookie: str | None = cookie
+            ) -> None:
+                ticket = rando_stuff_tab.get_auth_ticket(cookie) if cookie else None
+                if not ticket:
                     log_buffer.log(
                         'subplace',
-                        f'Launching Roblox URI to placeId={place_id} (multi-instance)',
+                        'Failed to get auth ticket for multi-instance join',
                     )
-                    if not self._launch_roblox_uri(roblox_player_uri):
-                        log_buffer.log('subplace', 'Failed to launch Roblox URI without elevation')
+                    return
 
-                threading.Thread(target=_launch_with_uri, daemon=True).start()
-                return
+                roblox_player_uri = rando_stuff_tab.build_auth_ticket_place_uri(
+                    ticket, str(place_id), job_id=job_id
+                )
+                log_buffer.log(
+                    'subplace',
+                    f'Launching Roblox URI to placeId={place_id} (multi-instance)',
+                )
+                if not self._launch_roblox_uri(roblox_player_uri):
+                    log_buffer.log('subplace', 'Failed to launch Roblox URI without elevation')
+
+            threading.Thread(target=_launch_with_uri, daemon=True).start()
+            return
         if job_id or selected_cookie:
             self.joining_place = True
 
             def _launch_ticketed_join() -> None:
-                from .rando_stuff_tab import build_auth_ticket_place_uri, get_auth_ticket
-
                 if not cookie:
                     log_buffer.log(
                         'subplace',
                         'Cannot join a specific job or selected account without a login token',
                     )
                     return
-                ticket = get_auth_ticket(cookie)
+                ticket = rando_stuff_tab.get_auth_ticket(cookie)
                 if not ticket:
                     log_buffer.log(
                         'subplace',
                         'Cannot join a specific job or selected account: auth ticket unavailable',
                     )
                     return
-                target = build_auth_ticket_place_uri(ticket, str(place_id), job_id=job_id)
+                target = rando_stuff_tab.build_auth_ticket_place_uri(
+                    ticket, str(place_id), job_id=job_id
+                )
                 if sys.platform == 'darwin':
                     launched = self._launch_roblox_uri(target, retry_cookie=cookie)
                 else:
@@ -2001,17 +1956,16 @@ class SubplaceJoinerTab(QWidget):
     def _launch_roblox_uri(self, target: str, *, retry_cookie: str | None = None) -> bool:
         """Launch user-requested joins with the active managed platform client."""
         if sys.platform == 'darwin':
-            from .macos_rosemary_launch import launch_from_feature
-            from .rando_stuff_tab import refresh_authenticated_launch_uri
-
             refresh = (
-                (lambda: refresh_authenticated_launch_uri(target, retry_cookie))
+                (lambda: rando_stuff_tab.refresh_authenticated_launch_uri(target, retry_cookie))
                 if retry_cookie is not None
                 else None
             )
             try:
                 self._invoker.call.emit(
-                    lambda: launch_from_feature(self, target, refresh_launch_uri=refresh)
+                    lambda: macos_rosemary_launch.launch_from_feature(
+                        self, target, refresh_launch_uri=refresh
+                    )
                 )
             except RuntimeError as exc:
                 log_buffer.log('subplace', f'Could not queue managed Roblox launch: {exc}')

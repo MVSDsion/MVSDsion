@@ -52,9 +52,10 @@ class MVSDsionService(SkinChoices, QObject):
         super().__init__()
         self.store = store or MVSDsionStore()
         self._snapshot = self.store.snapshot()
-        from ..utils.metadata import set_app_discord
+        from ..utils.metadata import set_app_discord, set_app_update_repo
 
         set_app_discord(self._snapshot.discord)  # Apply the last synced Discord invite
+        set_app_update_repo(self._snapshot.update_repo)
         self._sync_lock = threading.Lock()
         self._syncing = False
         self._status = ('Not synced yet', True)
@@ -82,8 +83,8 @@ class MVSDsionService(SkinChoices, QObject):
         self._applied_maps = self.pending_maps()
         # shortcut: assumes Roblox's cache matches the choices at startup; persist it if that misleads
         self._cleared_maps: ReplacementMaps = self._applied_maps
-        if sys.platform == 'win32':  # platform_windows imports winreg
-            from ..utils.platform_windows import cache_deleted_listeners
+        if sys.platform == 'win32':  # windows.desktop imports winreg
+            from ..utils.windows.desktop import cache_deleted_listeners
 
             cache_deleted_listeners.append(self._on_cache_deleted)
 
@@ -184,7 +185,8 @@ class MVSDsionService(SkinChoices, QObject):
         return self.store.general_values().get(key, '')
 
     def general_is_enabled(self, key: str) -> bool:
-        return self.store.general_enabled().get(key, True)
+        # General rows start off; the user turns on the ones they want
+        return self.store.general_enabled().get(key, False)
 
     def save_general(self, values: dict[str, str], switches: dict[str, bool]) -> None:
         """Apply the General tab's Save button: store everything and apply it."""
@@ -349,7 +351,7 @@ class MVSDsionService(SkinChoices, QObject):
         values = self.store.general_values()
         switches = self.store.general_enabled()
         for line in self.general_lines():
-            if switches.get(line.key, True):
+            if switches.get(line.key, False):
                 apply(line.source_id, values.get(line.key, ''))
         return ids, cdn, local
 
@@ -417,9 +419,10 @@ class MVSDsionService(SkinChoices, QObject):
                 self.store.set_skin_enabled(key, enabled=False)
         self.store.set_snapshot(snapshot)
         self._snapshot = snapshot
-        from ..utils.metadata import set_app_discord
+        from ..utils.metadata import set_app_discord, set_app_update_repo
 
         set_app_discord(snapshot.discord)
+        set_app_update_repo(snapshot.update_repo)
         self.snapshot_changed.emit()
         self._apply_maps()
 

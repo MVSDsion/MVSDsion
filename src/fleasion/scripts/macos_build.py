@@ -17,6 +17,12 @@ import urllib.request
 from functools import cached_property
 from pathlib import Path
 
+from fleasion.scripts.macos_sdl3 import (
+    SDL3_LIBRARY_NAME,
+    SDL3_LICENSE_NAME,
+    SDL3_METALLIB_NAME,
+    prepare_vendored_sdl3,
+)
 from fleasion.version import build_artifact_version, read_project_version
 
 log = logging.getLogger(__name__)
@@ -24,10 +30,13 @@ log = logging.getLogger(__name__)
 
 # Env defaults
 DEFAULT_TARGET_ARCHITECTURE = 'universal2'
-DEFAULT_DEPLOYMENT_TARGET = '11.0'
+# PySide6 6.12, the first release supporting Python 3.15, is tagged macOS 14.0,
+# but its Qt frameworks are built with a 14.4 minimum
+DEFAULT_DEPLOYMENT_TARGET = '14.4'
 DEFAULT_X86_ENVIRONMENT_PATH = '.tools/venv-x86'
 ARM64_PYTHON_PLATFORM = 'aarch64-apple-darwin'
 X86_64_PYTHON_PLATFORM = 'x86_64-apple-darwin'
+X86_64_RUST_TARGET = 'x86_64-apple-darwin'
 
 _SLICE_BUILD_ENV = 'FLEASION_MACOS_SLICE_BUILD'
 _HELPER_NAME = 'fleasion-proxy-helper'
@@ -39,6 +48,15 @@ _ALLOWED_SINGLE_ARCH_MACHO = frozenset(
         'Contents/Frameworks/Cryptodome/Cipher/_raw_aesni.abi3.so',
     }
 )
+# PySide6 6.12 builds its binding modules with the build machine's macOS 26 SDK
+# as their minimum, although the wheels are tagged 14.0 and the bundled Qt
+# frameworks need 14.4. Only these directories get their minimum lowered; Qt
+# itself, under PySide6/Qt, keeps its own and is still checked
+_PATCHED_MINIMUM_DIRECTORIES = (
+    'Contents/Frameworks/PySide6/',
+    'Contents/Frameworks/shiboken6/',
+)
+_UNPATCHED_MINIMUM_DIRECTORIES = ('Contents/Frameworks/PySide6/Qt/',)
 
 
 def subprocess_run(
@@ -104,7 +122,13 @@ class MacOSBuilder:
         """Create an environment isolated from the native arm64 venv."""
         environment = self.base_environment.copy()
         environment.update(
-            {'UV_PROJECT_ENVIRONMENT': str(self.x86_environment_path), 'UV_MANAGED_PYTHON': '1'}
+            {
+                'UV_PROJECT_ENVIRONMENT': str(self.x86_environment_path),
+                'UV_MANAGED_PYTHON': '1',
+                # The Intel uv still calls the arm64 Cargo, which would build
+                # libfleasion for arm64 unless given the Intel target
+                'CARGO_BUILD_TARGET': X86_64_RUST_TARGET,
+            }
         )
         return environment
 
@@ -213,6 +237,16 @@ class MacOSBuilder:
         self._require_payload(
             app_path, '_sounddevice_data/portaudio-binaries/libportaudio.dylib', build_label
         )
+        # Rosemary loads SDL3 and its Metal shaders together from _MEIPASS,
+        # which is Contents/Frameworks in an app bundle
+        sdl3_directory = contents_path / 'Frameworks/rosemary-libs'
+        for filename in (SDL3_LIBRARY_NAME, SDL3_METALLIB_NAME, SDL3_LICENSE_NAME):
+            if not (sdl3_directory / filename).is_file():
+                msg = (
+                    f'{build_label} completed, but bundled payload was not found: '
+                    f'{sdl3_directory.relative_to(app_path) / filename}'
+                )
+                raise RuntimeError(msg)
         soundfile_payloads = (
             '_soundfile_data/libsndfile_arm64.dylib',
             '_soundfile_data/libsndfile_x86_64.dylib',
@@ -234,6 +268,8 @@ class MacOSBuilder:
         self._require_architectures(
             app_path / 'Contents/MacOS' / self.executable_name, 'arm64', 'x86_64'
         )
+        sdl3 = self._require_payload(app_path, 'rosemary-libs/libSDL3.dylib', 'Universal app')
+        self._require_architectures(sdl3, 'arm64', 'x86_64')
         arm_helper = self._require_payload(
             app_path, f'{_HELPER_NAME}-arm64', 'Universal app', executable=True
         )
@@ -264,8 +300,8 @@ class MacOSBuilder:
             raise RuntimeError(msg)
 
     @staticmethod
-    def _minimum_macos_version(file_path: Path, architecture: str) -> str | None:
-        """Read a Mach-O slice's minimum supported macOS version."""
+    def _macos_versions(file_path: Path, architecture: str) -> tuple[str | None, str | None]:
+        """Read a Mach-O slice's minimum macOS version and the SDK it was built with."""
         result = subprocess_run(
             ['otool', '-arch', architecture, '-l', str(file_path)],
             capture_output=True,
@@ -274,6 +310,7 @@ class MacOSBuilder:
         )
         output = result.stdout if result.returncode == 0 else ''
         command: str | None = None
+        minimum: str | None = None
         for line in output.splitlines():
             value = line.strip()
             if value == 'cmd LC_BUILD_VERSION':
@@ -283,8 +320,57 @@ class MacOSBuilder:
             elif (command == 'build' and value.startswith('minos ')) or (
                 command == 'minimum' and value.startswith('version ')
             ):
-                return value.split(maxsplit=1)[1]
-        return None
+                minimum = value.split(maxsplit=1)[1]
+            elif command is not None and minimum is not None and value.startswith('sdk '):
+                return minimum, value.split(maxsplit=1)[1]
+        return minimum, None
+
+    @classmethod
+    def _minimum_macos_version(cls, file_path: Path, architecture: str) -> str | None:
+        """Read a Mach-O slice's minimum supported macOS version."""
+        return cls._macos_versions(file_path, architecture)[0]
+
+    def _lower_pyside_minimum_versions(self, app_path: Path) -> None:
+        """Lower the declared macOS minimum of PySide6's bindings to the deployment target.
+
+        Only the load command changes. The bindings call into Qt, which really
+        supports the target, and codesign runs afterwards to re-sign them.
+        """
+        target = self._version_tuple(self.deployment_target)
+        for file_path in self._regular_files(app_path):
+            relative_path = file_path.relative_to(app_path).as_posix()
+            if not relative_path.startswith(_PATCHED_MINIMUM_DIRECTORIES):
+                continue
+            if relative_path.startswith(_UNPATCHED_MINIMUM_DIRECTORIES):
+                continue
+
+            # vtool rewrites one slice per call, so universal files take two passes
+            for architecture in sorted(self._architectures(file_path) & {'arm64', 'x86_64'}):
+                minimum, sdk = self._macos_versions(file_path, architecture)
+                if minimum is None or self._version_tuple(minimum) <= target:
+                    continue
+                temporary_file = file_path.with_name(f'{file_path.name}.minos-tmp')
+                try:
+                    subprocess_run(
+                        [
+                            'vtool',
+                            '-arch',
+                            architecture,
+                            '-set-build-version',
+                            'macos',
+                            self.deployment_target,
+                            sdk or minimum,
+                            '-replace',
+                            '-output',
+                            str(temporary_file),
+                            str(file_path),
+                        ]
+                    )
+                    shutil.copymode(file_path, temporary_file)
+                    temporary_file.replace(file_path)
+                except BaseException:
+                    temporary_file.unlink(missing_ok=True)
+                    raise
 
     @staticmethod
     def _version_tuple(version: str) -> tuple[int, ...]:
@@ -370,10 +456,13 @@ class MacOSBuilder:
         """Build the Intel slice in an isolated Rosetta environment."""
         self._ensure_x86_uv()
         shutil.rmtree(self.x86_environment_path, ignore_errors=True)
-        # Intel uv resolves the same Python pin for the configured macOS target
+        # Intel uv resolves the same Python pin for the configured macOS target.
+        # An editable libfleasion would write its Intel module over the arm64
+        # one in libfleasion/python, leaving the native venv unable to import it
         self._x86_uv(
             'sync',
             '--locked',
+            '--no-editable',
             '--python-platform',
             X86_64_PYTHON_PLATFORM,
             '--group',
@@ -393,6 +482,8 @@ class MacOSBuilder:
         self._require_architectures(
             self.app_path / 'Contents/MacOS' / self.executable_name, architecture
         )
+        sdl3 = self._require_payload(self.app_path, 'rosemary-libs/libSDL3.dylib', build_label)
+        self._require_architectures(sdl3, architecture)
         helper = self._require_payload(
             self.app_path, f'{_HELPER_NAME}-{architecture}', build_label, executable=True
         )
@@ -495,7 +586,9 @@ class MacOSBuilder:
     def _finalize_app(self, app_path: Path, architecture: str) -> None:
         """Sign, validate, and package a completed app bundle."""
         self._verify_app_bundle(app_path, 'Final app')
+        self._lower_pyside_minimum_versions(app_path)
         subprocess_run(['codesign', '--force', '--deep', '--sign', '-', str(app_path)])
+        subprocess_run(['codesign', '--verify', '--strict', '--deep', str(app_path)])
 
         if architecture == 'universal2':
             self._verify_app_architectures(app_path)
@@ -539,6 +632,8 @@ class MacOSBuilder:
             )
             raise RuntimeError(msg)
 
+        # Ship the SDL3 runtime Rosemary loads dynamically, even on stock macOS
+        prepare_vendored_sdl3()
         if self.target_architecture in {'arm64', 'x86_64'}:
             if self.target_architecture == 'arm64':
                 self._build_arm64()

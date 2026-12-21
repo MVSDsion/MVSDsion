@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from ..localization import tr
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, QRect, Qt, QTimer
+from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, Qt, QTimer
 from PySide6.QtWidgets import (
     QGraphicsOpacityEffect,
     QHBoxLayout,
@@ -109,10 +109,18 @@ class SyncBar(QWidget):
         if self._tip_shown or self.service.store.tip_hidden('clear_cache'):
             return
         self._tip_shown = True
-        window = self.window()
-        central = getattr(window, 'centralWidget', None)
-        host = central() if callable(central) and central() is not None else window
-        ClearCacheTip(host, self.service, self.clear_button).open_panel()
+        from PySide6.QtWidgets import QCheckBox
+
+        from .toast import show_toast
+
+        never = QCheckBox("Don't show again")
+        store = self.service.store
+
+        def closed() -> None:
+            if never.isChecked():
+                store.hide_tip('clear_cache')
+
+        show_toast(self, 'Tip', CLEAR_CACHE_TIP, extra=never, timeout_ms=9000, on_close=closed)
 
     def _sync_clicked(self) -> None:
         from ..mvsdsion.service import SYNC_COOLDOWN_SECONDS
@@ -156,92 +164,3 @@ CLEAR_CACHE_TIP = (
     'press Clear Cache and rejoin. This is a common issue with asset replacement and '
     "can't be fully prevented."
 )
-
-
-class ClearCacheTip(QWidget):
-    """Glass tip over the window after Clear Cache; grows out of the button."""
-
-    def __init__(self, host: QWidget, service: MVSDsionService, source: QWidget) -> None:
-        from PySide6.QtWidgets import QCheckBox, QVBoxLayout
-
-        from .mvsdsion_common import CardFrame, muted_label, title_label
-
-        super().__init__(host)
-        self._service = service
-        self._source_widget = source
-        self._closing = False
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.card = CardFrame(self)
-        layout = QVBoxLayout(self.card)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(10)
-        layout.addWidget(title_label('Tip', 13))
-        text = muted_label(CLEAR_CACHE_TIP)
-        text.setStyleSheet('')
-        layout.addWidget(text)
-        row = QHBoxLayout()
-        self.never = QCheckBox("Don't show again")
-        row.addWidget(self.never, 1)
-        ok = QPushButton('OK')
-        ok.setObjectName('mvsdsionTipOk')
-        ok.setStyleSheet(button_qss(ok))
-        ok.clicked.connect(self.close_panel)  # pyright: ignore[reportUnknownMemberType]
-        row.addWidget(ok)
-        layout.addLayout(row)
-        self.card.setFixedWidth(420)
-
-    def _card_rect(self) -> QRect:
-        height = self.card.heightForWidth(420) if self.card.hasHeightForWidth() else self.card.sizeHint().height()
-        return QRect((self.width() - 420) // 2, (self.height() - height) // 2, 420, height)
-
-    def paintEvent(self, _event: object) -> None:  # noqa: N802
-        from PySide6.QtGui import QColor, QPainter
-
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 120))
-        painter.end()
-
-    def mousePressEvent(self, a0: object) -> None:  # noqa: N802
-        if a0 is not None and not self.card.geometry().contains(a0.position().toPoint()):  # pyright: ignore[reportAttributeAccessIssue]
-            self.close_panel()
-
-    def keyPressEvent(self, a0: object) -> None:  # noqa: N802
-        if a0 is not None and a0.key() in (Qt.Key.Key_Escape, Qt.Key.Key_Return, Qt.Key.Key_Enter):  # pyright: ignore[reportAttributeAccessIssue]
-            self.close_panel()
-
-    def open_panel(self) -> None:
-        from PySide6.QtCore import QRectF
-
-        from .grow_pop import GrowPop, source_of
-
-        parent = self.parentWidget()
-        if parent is not None:
-            self.setGeometry(parent.rect())
-        self.card.setGeometry(self._card_rect())
-        self.show()
-        self.raise_()
-        source, picture = source_of(self._source_widget, parent)
-        target = QRectF(self.card.geometry())
-        self.hide()
-
-        def landed() -> None:
-            if not self._closing:
-                self.show()
-                self.raise_()
-                self.setFocus()
-
-        GrowPop(self, target, source, picture, opening=True, done=landed)
-
-    def close_panel(self) -> None:
-        from PySide6.QtCore import QRectF
-
-        from .grow_pop import GrowPop, source_of
-
-        if self._closing:
-            return
-        self._closing = True
-        if self.never.isChecked():
-            self._service.store.hide_tip('clear_cache')
-        source, picture = source_of(self._source_widget, self.parentWidget())
-        GrowPop(self, QRectF(self.card.geometry()), source, picture, opening=False, done=self.deleteLater)
-        self.hide()

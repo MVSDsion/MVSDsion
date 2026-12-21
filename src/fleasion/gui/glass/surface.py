@@ -1,109 +1,74 @@
-"""Painting the glass window surface, including the optional wallpaper backdrop."""
+"""Painting flat Glass windows and shaping their edges."""
 
 from __future__ import annotations
 
-import sys
-from typing import TYPE_CHECKING, Final, override
+from typing import TYPE_CHECKING, Final, cast, override
 from weakref import WeakKeyDictionary
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt
 from PySide6.QtGui import (
-    QBrush,
     QColor,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QRegion,
-    QTransform,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractScrollArea,
     QApplication,
     QDialog,
     QHeaderView,
     QMainWindow,
     QMenu,
-    QPushButton,
+    QScrollArea,
     QWidget,
 )
 from shiboken6 import isValid
 
-from .desktop_blur import blur
-from .itemview import RoundedItemViewEffect
-from .state import state
+from .chrome import sync_window_margins, window_framed, window_rim_width
+from .itemview import ComboPopupEffect, ItemViewChrome, WidgetCorners
+from .layered import LayeredResizeGuard
+from .menus import PANEL_RADIUS, TOOLTIP_RADIUS
 from .style import RADIUS, glass_colors
-from .transparency import enable_transparency, has_alpha, restore_transparency
-from .wallpaper import wallpapers
+from .transparency import (
+    RECREATING_PLATFORMS,
+    enable_popup_transparency,
+    enable_transparency,
+    has_alpha,
+    restore_popup_flags,
+    restore_transparency,
+)
 
 if TYPE_CHECKING:
-    from PySide6.QtGui import QScreen
+    from PySide6.QtGui import QPaintEvent
 
-    from .stylesheets import WindowStyles
+    from .stylesheets import ControlStyles
 
-_COMPACT_BUTTON_MAX: Final = 40
-_ARROW_BUTTON_MAX: Final = 24
-_FALLBACK_BACKDROP: Final = (20, 22, 34)
+
 # Qt creates combo popups and tooltips itself, so their Python wrappers can be
-# collected while the widget lives on. Original attributes stay on the widget
+# collected while the widget lives on. The original attributes are therefore
+# stored on the widget, as bit flags in a dynamic property
 _ORIGINAL_TRANSPARENCY: Final = 'glassOriginalTransparency'
+_ADDED_HOVER: Final = 'glassAddedViewportHover'
 _TRANSLUCENT: Final = 1
 _NO_SYSTEM_BACKGROUND: Final = 2
 
 
-def _fallback_color() -> QColor:
-    return (
-        QColor(*_FALLBACK_BACKDROP)
-        if state.dark and state.base_palette is None
-        else glass_colors().surface
-    )
-
-
-def effective_opacity() -> float:
-    """Use the chosen background opacity regardless of compositor blur support."""
-    return state.settings.opacity
-
-
-def _screen(window: QWidget) -> QScreen | None:
-    # Qt returns no screen for a window that is not shown yet
-    return window.screen()
-
-
-def _origin_in_screen(window: QWidget, width: int, height: int) -> QPoint:
-    """Where the window sits on its screen; centred when the platform hides it."""
-    screen = _screen(window)
-    if QApplication.platformName().startswith('wayland') or screen is None:
-        # Wayland clients cannot learn their global position
-        return QPoint((width - window.width()) // 2, (height - window.height()) // 2)
-    return window.mapToGlobal(QPoint(0, 0)) - screen.geometry().topLeft()
-
-
-def _paint_wallpaper(painter: QPainter, window: QWidget, path: QPainterPath) -> None:
-    screen = _screen(window)
-    if screen is None:
-        return
-    geometry = screen.geometry()
-    # Cover the screen, or the window if it is larger than the screen
-    width = max(geometry.width(), window.width())
-    height = max(geometry.height(), window.height())
-    image = wallpapers.image(width, height, screen.name())
-    if image.isNull():
-        painter.fillPath(path, _fallback_color())
-        return
-    origin = _origin_in_screen(window, width, height)
-    wallpaper = QBrush(image)
-    wallpaper.setTransform(QTransform.fromTranslate(-origin.x(), -origin.y()))
-    painter.fillPath(path, wallpaper)
-
-
-# ---------------------------------------------------------------- surface
-
-
 def paint_glass(
-    painter: QPainter, rect: QRectF, radius: float, window: QWidget | None = None
+    painter: QPainter,
+    rect: QRectF,
+    radius: float,
+    *,
+    rim_width: int = 0,
 ) -> None:
-    """Replace the previous surface, then paint the backdrop, sheen and rim."""
-    # Translucent paints must replace the backing store, including old child pixels
+    """Paint the opaque interior and clear stale pixels around rounded corners."""
+    surface = glass_colors().surface
+    if radius <= 0:
+        painter.fillRect(rect.toAlignedRect(), surface)
+        return
+
     painter.save()
     painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
     painter.fillRect(rect.toAlignedRect(), Qt.GlobalColor.transparent)
@@ -111,95 +76,83 @@ def paint_glass(
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     path = QPainterPath()
     path.addRoundedRect(rect, radius, radius)
-    if window is not None and _opaque_fallback(window):
-        painter.fillPath(path, _fallback_color())
-    if window is not None and state.settings.backdrop == 'wallpaper':
-        _paint_wallpaper(painter, window, path)
-    colors = glass_colors()
-    surface = QColor(colors.surface)
-    surface.setAlpha(round(255 * effective_opacity()))
     painter.fillPath(path, surface)
-    sheen = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-    sheen.setColorAt(0.0, QColor(255, 255, 255, 34))
-    sheen.setColorAt(0.25, QColor(255, 255, 255, 10))
-    sheen.setColorAt(1.0, QColor(255, 255, 255, 4))
-    painter.fillPath(path, sheen)
-    rim = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-    rim.setColorAt(0.0, QColor(255, 255, 255, 120))
-    rim.setColorAt(0.12, QColor(255, 255, 255, 40))
-    rim.setColorAt(1.0, QColor(255, 255, 255, 22))
-    painter.setPen(QPen(rim, 1.0))
+
+    if not rim_width:
+        return
+
+    # Rim: a bright top edge fading down the sides
+    edge = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+    edge.setColorAt(0.0, QColor(255, 255, 255, 60))
+    edge.setColorAt(0.3, QColor(255, 255, 255, 22))
+    edge.setColorAt(1.0, QColor(255, 255, 255, 14))
+    painter.setPen(QPen(edge, rim_width))
     painter.drawPath(path)
 
 
-def _repolish_later(widget: QWidget) -> None:
-    def repolish() -> None:
-        if not isValid(widget):
-            return
-        style = widget.style()
-        style.unpolish(widget)
-        style.polish(widget)
-
-    QTimer.singleShot(0, repolish)
+#
+# Helpers
+#
 
 
 def _is_window(obj: QObject | None) -> bool:
     return isinstance(obj, (QMainWindow, QDialog)) and obj.isWindow()
 
 
-def _opaque_fallback(window: QWidget) -> bool:
-    # Windows and macOS require frameless windows for per-pixel translucency
-    return sys.platform in {'win32', 'darwin'} and not (
-        window.windowFlags() & Qt.WindowType.FramelessWindowHint
-    )
+def _native_frame(window: QWidget) -> bool:
+    # Only frameless windows draw their own rounded outline. A natively framed one
+    # paints a square surface, where an alpha channel only adds compositing work
+    # and, on X11 and Windows, a recreated native window
+    return not window.windowFlags() & Qt.WindowType.FramelessWindowHint
+
+
+#
+# Windows
+#
+
+
+# Events the Glass window filter reacts to; it filters every event in the application
+_SURFACE_EVENTS: Final = frozenset(
+    {
+        QEvent.Type.Polish,
+        QEvent.Type.Show,
+        QEvent.Type.Resize,
+        QEvent.Type.WindowStateChange,
+        QEvent.Type.Paint,
+        QEvent.Type.UpdateRequest,
+    }
+)
 
 
 class GlassWindows(QObject):
-    """Gives top-level windows an alpha surface and paints the glass on them."""
-
-    blur_status_changed = Signal()
+    """Paints the glass on top-level windows, giving frameless ones an alpha surface."""
 
     def __init__(
         self,
         app: QApplication,
         original_popup_masks: dict[QWidget, QRegion] | None = None,
-        stylesheets: WindowStyles | None = None,
+        stylesheets: ControlStyles | None = None,
         original_popup_attributes: dict[QWidget, tuple[bool, bool]] | None = None,
     ) -> None:
         super().__init__(app)
         self._app = app
         self._stylesheets = stylesheets
+
+        # State to undo when Glass is turned off
         self._original_popup_masks: WeakKeyDictionary[QWidget, QRegion] = WeakKeyDictionary(
             original_popup_masks or {}
         )
         self._original_popup_attributes: WeakKeyDictionary[QWidget, tuple[bool, bool]] = (
             WeakKeyDictionary(original_popup_attributes or {})
         )
-        self._button_properties: WeakKeyDictionary[QPushButton, set[str]] = WeakKeyDictionary()
         self._original_masks: WeakKeyDictionary[QWidget, QRegion] = WeakKeyDictionary()
-        self._wallpaper_timer = QTimer(self)
-        self._wallpaper_timer.setInterval(100)
-        self._wallpaper_timer.timeout.connect(self.refresh_wallpaper)
-        self._wallpaper_timer.start()
-        self.refresh_wallpaper()
 
-    def refresh_wallpaper(self) -> None:
-        blur_changed = blur.poll_refresh()
-        if blur_changed:
-            self.blur_status_changed.emit()
-        changed = blur_changed
-        if state.settings.backdrop == 'wallpaper' and wallpapers.refresh_source():
-            changed = True
-        if changed:
-            for window in self._app.topLevelWidgets():
-                window.update()
+        # Layered windows on Windows must not repaint ahead of a pending resize
+        self._layered = LayeredResizeGuard(self)
 
     def restore(self) -> None:
-        self._wallpaper_timer.stop()
-        blur.stop_polling()
-        wallpapers.close()
-        # Restore parent windows before their popup children, since recreating
-        # a native X11 parent may also invalidate its children's native handles
+        # Window transparency. Parents go before their popup children, since
+        # recreating a native X11 parent may also invalidate its children's handles
 
         def parent_depth(window: QWidget) -> int:
             depth = 0
@@ -217,16 +170,21 @@ class GlassWindows(QObject):
         for window in sorted(remembered, key=parent_depth):
             if not isValid(window):
                 continue
+
             original = window.property(_ORIGINAL_TRANSPARENCY)
             flags = original if isinstance(original, int) else 0
+
             # None removes the dynamic property again
             window.setProperty(_ORIGINAL_TRANSPARENCY, None)
+            restore_popup_flags(window)
             restore_transparency(
                 window,
                 translucent=bool(flags & _TRANSLUCENT),
                 no_system_background=bool(flags & _NO_SYSTEM_BACKGROUND),
             )
             window.update()
+
+        # Window masks
         for widget, original_mask in list(self._original_masks.items()):
             if isValid(widget):
                 if original_mask.isEmpty():
@@ -234,13 +192,23 @@ class GlassWindows(QObject):
                 else:
                     widget.setMask(original_mask)
         self._original_masks.clear()
-        for view in self._app.allWidgets():
-            if isValid(view) and isinstance(view.graphicsEffect(), RoundedItemViewEffect):
-                view.setGraphicsEffect(None)  # pyright: ignore[reportArgumentType]
-        # QSS removal does not always undo the masks Qt adds to native popups
+
+        # Item view hover, combo popups and header decorations
+        for widget in self._app.allWidgets():
+            if not isValid(widget):
+                continue
+            if widget.property(_ADDED_HOVER):
+                widget.setAttribute(Qt.WidgetAttribute.WA_Hover, on=False)
+                widget.setProperty(_ADDED_HOVER, None)
+            if isinstance(effect := widget.graphicsEffect(), ComboPopupEffect):
+                effect.detach()
+        ItemViewChrome.detach_all(self._app.allWidgets())
+
+        # Popup masks. QSS removal does not always undo the masks Qt adds to native popups
         for widget in self._app.allWidgets():
             if not isValid(widget) or not self.is_rounded_popup(widget):
                 continue
+
             original = self._original_popup_masks.get(widget)
             if original is None or original.isEmpty():
                 widget.clearMask()
@@ -248,19 +216,13 @@ class GlassWindows(QObject):
                 widget.setMask(original)
         self._original_popup_masks.clear()
         self._original_popup_attributes.clear()
-        for button, names in list(self._button_properties.items()):
-            if not isValid(button):
-                continue
-            for name in names:
-                # None removes the dynamic property, restoring its initial absence
-                button.setProperty(name, None)
-        self._button_properties.clear()
 
     def remember_window(self, window: QWidget) -> None:
         # Root windows created during Glass predate their custom title bar, but
         # popup widgets may already have Glass QSS attributes when polished
         if isinstance(window.property(_ORIGINAL_TRANSPARENCY), int):
             return
+
         original = self._original_popup_attributes.get(window)
         if original is not None:
             translucent, no_background = original
@@ -270,10 +232,15 @@ class GlassWindows(QObject):
         else:
             translucent = window.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
             no_background = window.testAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+
         flags = (_TRANSLUCENT if translucent else 0) | (
             _NO_SYSTEM_BACKGROUND if no_background else 0
         )
         window.setProperty(_ORIGINAL_TRANSPARENCY, flags)
+
+    #
+    # Shape
+    #
 
     @staticmethod
     def is_combo_popup(widget: QWidget) -> bool:
@@ -289,25 +256,32 @@ class GlassWindows(QObject):
 
     @staticmethod
     def _mask_radius(widget: QWidget) -> int:
-        if widget.property('glassOwnSurface') or widget.isMaximized():
+        if widget.property('glassOwnSurface'):
             return 0
+
         if _is_window(widget) and widget.property('glassChrome'):
-            return RADIUS
+            return RADIUS if window_framed(widget) else 0
+
+        # Menus and combo popups
         if (
             widget.isWindow()
             and widget.windowFlags() & Qt.WindowType.Popup
             and (isinstance(widget, QMenu) or GlassWindows.is_combo_popup(widget))
         ):
-            return 12
+            return round(PANEL_RADIUS)
+
         if widget.isWindow() and widget.windowType() == Qt.WindowType.ToolTip:
-            return 8
+            return round(TOOLTIP_RADIUS)
+
         return 0
 
     def update_window_shape(self, widget: QWidget) -> None:
-        # On X11, switching a shown window to translucent commonly retains its
-        # original 24-bit visual. QSS border-radius alone does not clip it.
+        # On X11 and Windows, a window made translucent after it was created can
+        # keep an opaque surface. QSS border-radius alone does not clip it
         if not widget.isWindow():
             return
+
+        # Windows with an alpha channel round themselves; drop any mask we added
         if has_alpha(widget):
             if widget in self._original_masks:
                 original = self._original_masks.pop(widget)
@@ -318,8 +292,11 @@ class GlassWindows(QObject):
             if self.is_rounded_popup(widget):
                 widget.clearMask()
             return
-        if QApplication.platformName() != 'xcb':
+
+        if QApplication.platformName() not in RECREATING_PLATFORMS:
             return
+
+        # Nothing to round; restore the original mask
         if not widget.isWindow() or (radius := self._mask_radius(widget)) <= 0:
             if widget in self._original_masks:
                 original = self._original_masks.pop(widget)
@@ -328,8 +305,11 @@ class GlassWindows(QObject):
                 else:
                     widget.setMask(original)
             return
+
         if widget.width() < 2 or widget.height() < 2:
             return
+
+        # Clip the opaque window to its rounded outline
         if widget not in self._original_masks:
             self._original_masks[widget] = QRegion(widget.mask())
         rect = QRectF(0, 0, widget.width(), widget.height())
@@ -337,47 +317,75 @@ class GlassWindows(QObject):
         path.addRoundedRect(rect, min(radius, widget.width() / 2), min(radius, widget.height() / 2))
         widget.setMask(QRegion(path.toFillPolygon().toPolygon()))
 
-    def polish_itemview(self, widget: QWidget) -> None:
+    def polish_scroll_area(self, widget: QWidget) -> None:
+        # Framed scroll areas are wells, with corners rounded like the item views'
+        if isinstance(widget, QScrollArea):
+            ItemViewChrome.attach(widget)
+            return
         if not isinstance(widget, QAbstractItemView) or isinstance(widget, QHeaderView):
             return
-        if widget.graphicsEffect() is None:
-            popup = self.is_combo_popup(widget.window())
-            radius = 12 if popup else RADIUS
-            widget.setGraphicsEffect(RoundedItemViewEffect(widget, radius=radius, popup=popup))
+
+        # Qt tracks the hovered index and invalidates both rows on the viewport
+        viewport = widget.viewport()
+        if not viewport.testAttribute(Qt.WidgetAttribute.WA_Hover):
+            viewport.setProperty(_ADDED_HOVER, True)  # ruff: ignore[boolean-positional-value-in-call] - Qt API
+            viewport.setAttribute(Qt.WidgetAttribute.WA_Hover)
+
+        if self.is_combo_popup(widget.window()) and widget.graphicsEffect() is None:
+            widget.setGraphicsEffect(ComboPopupEffect(widget))
+        ItemViewChrome.attach(widget)
+
+    #
+    # Events
+    #
 
     @override
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if not isinstance(watched, QWidget) or not isValid(watched):
-            return False
+        # Rejects most events by type before the costlier validity checks
         kind = event.type()
+        if kind not in _SURFACE_EVENTS or not isinstance(watched, QWidget) or not isValid(watched):
+            return False
         if kind == QEvent.Type.Polish:
-            self.polish(watched)
-            self.polish_itemview(watched)
-        elif kind == QEvent.Type.ParentChange and self._stylesheets is not None:
-            self._stylesheets.polish(watched)
+            if self._stylesheets is not None:
+                self._stylesheets.polish(watched)
+            if isinstance(watched, QAbstractScrollArea):
+                self.polish_scroll_area(watched)
+            elif watched.isWindow():
+                self.polish_window(watched)
+            else:
+                WidgetCorners.attach(watched)
+
         elif kind in {QEvent.Type.Show, QEvent.Type.Resize, QEvent.Type.WindowStateChange}:
-            if (
-                kind == QEvent.Type.Show
-                and self._stylesheets is not None
-                and self.is_rounded_popup(watched)
-            ):
+            if not watched.isWindow():
+                if kind == QEvent.Type.Show and isinstance(watched, QAbstractScrollArea):
+                    self.polish_scroll_area(watched)
+                return False
+            if kind == QEvent.Type.Resize:
+                self._layered.resized(watched)
+            elif kind == QEvent.Type.WindowStateChange:
+                sync_window_margins(watched)
+            elif kind == QEvent.Type.Show and self._stylesheets is not None:
                 self._stylesheets.polish(watched)
             self.update_window_shape(watched)
-            self.polish_itemview(watched)
-        elif kind in {QEvent.Type.Move, QEvent.Type.StyleChange}:
-            self.polish_itemview(watched)
+
         elif kind == QEvent.Type.Paint and self._paints(watched):
+            # Native decorations already outline the window, so only the
+            # custom chrome draws its own rim
             painter = QPainter(watched)
-            framed = bool(watched.property('glassChrome')) and not watched.isMaximized()
-            rect = QRectF(watched.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-            paint_glass(painter, rect, RADIUS if framed else 0, watched)
+            width = window_rim_width(watched)
+            # Most control paints touch neither the rim nor the corners
+            dirty = cast('QPaintEvent', event).rect()
+            if width and watched.rect().adjusted(RADIUS, RADIUS, -RADIUS, -RADIUS).contains(dirty):
+                painter.fillRect(dirty, glass_colors().surface)
+            else:
+                half = width / 2
+                rect = QRectF(watched.rect()).adjusted(half, half, -half, -half)
+                paint_glass(painter, rect, RADIUS if width else 0, rim_width=width)
             painter.end()
-        elif (
-            kind == QEvent.Type.Move
-            and state.settings.backdrop == 'wallpaper'
-            and _is_window(watched)
-        ):
-            watched.update()  # The wallpaper slice follows the window
+
+        elif kind == QEvent.Type.UpdateRequest:
+            return self._layered.defer(watched)
+
         return False
 
     @staticmethod
@@ -386,43 +394,25 @@ class GlassWindows(QObject):
             _is_window(widget)
             and (
                 widget.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-                or _opaque_fallback(widget)
+                or _native_frame(widget)
             )
             and not widget.property('glassOwnSurface')
         )
 
-    def _mark_button(self, button: QPushButton, name: str) -> None:
-        # Properties supplied by the application belong to the application.
-        # Only record and undo the dynamic properties Glass itself introduces.
-        if button.property(name) is not None:
-            return
-        button.setProperty(name, True)  # ruff: ignore[boolean-positional-value-in-call] - Qt API
-        self._button_properties.setdefault(button, set()).add(name)
-        _repolish_later(button)
+    #
+    # Polish
+    #
 
-    def polish(self, widget: QWidget) -> None:
-        if self._stylesheets is not None:
-            self._stylesheets.polish(widget)
+    def polish_window(self, widget: QWidget) -> None:
+        # Frameless windows get an alpha channel for their rounded corners
         if _is_window(widget):
             self.remember_window(widget)
-            translucent = not _opaque_fallback(widget)
-            if translucent:
+            if not _native_frame(widget):
                 enable_transparency(widget)
             else:
                 widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, on=False)
                 widget.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, on=False)
+
         elif self.is_rounded_popup(widget):
             self.remember_window(widget)
-            enable_transparency(widget)
-        elif not isinstance(widget, QPushButton):
-            return
-        elif (
-            widget.isFlat()
-            and widget.maximumWidth() <= _ARROW_BUTTON_MAX
-            and widget.property('glassArrow') is None
-        ):
-            self._mark_button(widget, 'glassArrow')
-        elif (
-            0 < widget.maximumWidth() <= _COMPACT_BUTTON_MAX and widget.property('compact') is None
-        ):
-            self._mark_button(widget, 'compact')
+            enable_popup_transparency(widget)

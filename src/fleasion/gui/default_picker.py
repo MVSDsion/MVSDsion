@@ -85,9 +85,11 @@ class DefaultPickerPanel(QWidget):
         service: MVSDsionService,
         options: tuple[DefaultSkin, ...],
         current: DefaultSkin | None,
+        on_pick_live: object = None,
     ) -> None:
         super().__init__(host)
         self.result: DefaultSkin | None = None
+        self._on_pick_live = on_pick_live  # Set: apply each pick and stay open
         self._closing = False
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.card = CardFrame(self)
@@ -119,7 +121,13 @@ class DefaultPickerPanel(QWidget):
 
     def _pick(self, item: DefaultSkin) -> None:
         self.result = item
-        self.close_panel()
+        if self._on_pick_live is None:
+            self.close_panel()
+            return
+        # Apply the choice and keep the picker open, with the new tile highlighted
+        for tile in self._tiles:
+            tile.image.set_active(tile.item.key == item.key)
+        self._on_pick_live(item)  # type: ignore[operator]
 
     # Geometry, painting and input
 
@@ -214,9 +222,10 @@ def pick_default(
     service: MVSDsionService,
     options: tuple[DefaultSkin, ...],
     current: DefaultSkin | None = None,
+    on_pick_live: object = None,
 ) -> DefaultSkin | None:
     """Show the picker over the window and wait for the choice (``None`` = cancelled)."""
-    panel = DefaultPickerPanel(_host(parent), service, options, current)
+    panel = DefaultPickerPanel(_host(parent), service, options, current, on_pick_live)
     # Grow out of the badge that was clicked (or the card/window that asked)
     badge = getattr(parent, 'badge', None)
     panel.source_widget = badge if isinstance(badge, QWidget) and badge.isVisible() else parent

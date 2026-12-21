@@ -8,14 +8,15 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QObject, Signal, Slot
 
 from fleasion.app.qt_runtime import linux_gui_dependency_packages
-from fleasion.proxy.master import find_roblox_dirs
-from fleasion.utils.autostart import sync_autostart
-from fleasion.utils.desktop_integration import sync_desktop_integration
+from fleasion.proxy.system.roblox_installs import find_roblox_dirs
+from fleasion.utils.integration.autostart import sync_autostart
+from fleasion.utils.integration.shortcuts import sync_desktop_integration
 from fleasion.utils.logging import log_buffer
 from fleasion.utils.paths import CONFIG_DIR
+from fleasion.utils.roblox.fflag_resolution import warm_known_names
 
 if TYPE_CHECKING:
-    from fleasion.config.manager import ConfigManager
+    from fleasion.config.app_config import AppConfig
 
 
 class StartupTasks(QObject):
@@ -23,11 +24,13 @@ class StartupTasks(QObject):
 
     completed = Signal()
 
-    def __init__(self, config: ConfigManager, *, autostart: bool, parent: QObject) -> None:
+    def __init__(self, config: AppConfig, *, autostart: bool, parent: QObject) -> None:
         super().__init__(parent)
-        self._desktop = config.first_time_setup_complete and config.desktop_integration
-        self._autostart = config.first_time_setup_complete and autostart
-        self._proxy_mode = config.proxy_mode
+        self._desktop = (
+            config.state.first_time_setup_complete and config.settings.desktop_integration
+        )
+        self._autostart = config.state.first_time_setup_complete and autostart
+        self._proxy_mode = config.settings.proxy_mode
         self._thread: Thread | None = None
         self.missing_packages: list[str] = []
         self.desktop_failed = False
@@ -42,6 +45,9 @@ class StartupTasks(QObject):
         self._thread = Thread(target=self._run, name='fleasion-startup', daemon=False)
         self._thread.start()
 
+        # Read-only cache warming, so it never holds up shutdown
+        Thread(target=self._warm_fastflag_names, name='fleasion-fflag-names', daemon=True).start()
+
     def _run(self) -> None:
         try:
             self.missing_packages = linux_gui_dependency_packages()
@@ -51,6 +57,13 @@ class StartupTasks(QObject):
             log_buffer.log('Startup', f'Environment check failed: {exc}')
         finally:
             self.completed.emit()
+
+    @staticmethod
+    def _warm_fastflag_names() -> None:
+        try:
+            warm_known_names()
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            log_buffer.log('FastFlags', f'Could not preload cached names: {exc}')
 
     def _sync_integrations(self) -> None:
         if self._desktop:
