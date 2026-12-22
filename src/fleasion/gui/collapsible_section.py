@@ -235,7 +235,7 @@ class CollapsibleSection(QWidget):
             header_color.setAlpha(11)
             painter.fillPath(path.intersected(header_path), header_color)
 
-        painter.setPen(colors.section_border)
+        painter.setPen(ThemeManager.block_outline(self.palette()))
         painter.drawPath(path)
         painter.end()
 

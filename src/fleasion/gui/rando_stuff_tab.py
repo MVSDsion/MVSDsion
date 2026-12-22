@@ -2165,12 +2165,27 @@ class RandoStuffTab(QWidget):
     # MVSDsion's Accounts tab: account cards drive the same logic as the list
 
     def account_names(self) -> list[str]:
-        return [self._account_list.item(row).text() for row in range(self._account_list.count())]
+        return [acc.get('username') or tr('rando.account.unknown_parenthesized') for acc in self._accounts]
 
-    def switch_account(self, idx: int) -> None:
-        """Use this account (one click on its card)."""
+    def account_expired(self, idx: int) -> bool:
+        """Whether the boot check found this account's cookie expired (it renames the list row)."""
+        item = self._account_list.item(idx)
+        return item is not None and item.text() == tr('ui.gui.rando_stuff_tab.expired_right_click_to_update')
+
+    def switch_account(self, idx: int) -> bool:
+        """Use this account; False when the switch failed (the user was told why)."""
         self._account_list.setCurrentRow(idx)
         self._on_switch_account()
+        return self._last_switched_account is self._accounts[idx]
+
+    def change_cookie(self, idx: int) -> None:
+        self._change_cookie(idx)
+
+    def launch_account(self) -> None:
+        self._on_launch_account()
+
+    def follow_user(self) -> None:
+        self._on_follow_user()
 
     @property
     def active_account(self) -> str:

@@ -27,7 +27,9 @@ def cdn_cache_path(cdn_url: str) -> Path:
     """Where a CDN replacement is downloaded to; shared by routing and prewarming."""
     ext = Path(urlparse(cdn_url).path).suffix.lower()
     url_hash = hashlib.md5(cdn_url.encode(), usedforsecurity=False).hexdigest()
-    return APP_CACHE_DIR / f'{url_hash}{ext}'
+    # MVSDsion: this folder survives cache clears. Fetching every skin again at each start
+    # lost the race with Roblox whenever the image host was slow
+    return APP_CACHE_DIR / 'predownloaded' / f'{url_hash}{ext}'
 
 
 PREWARM_IMAGE_EXTENSIONS = frozenset({'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tga'})

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING, Final, Literal, Protocol, overload
 
-from fleasion.utils import APP_CACHE_DIR, log_buffer
+from fleasion.utils import log_buffer
 from fleasion.utils.net.http import http_download_to
 
 from .boundary import dynamic_boundary
@@ -114,14 +115,19 @@ def fetch_asset(
 
 def download_remote_file(url: str, dest: Path, label: str) -> bool:
     """Download a URL to ``dest`` once, reusing an earlier download."""
+    # A download cut off halfway must never pass for the finished file
+    partial = dest.with_name(f'{dest.stem}.{threading.get_ident()}.part')
     try:
-        APP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists():
             return True
         log_buffer.log('Downloader', f'Downloading remote {label}: {url}')
-        http_download_to(url, dest, timeout=30, headers={'User-Agent': _DOWNLOAD_USER_AGENT})
+        http_download_to(url, partial, timeout=30, headers={'User-Agent': _DOWNLOAD_USER_AGENT})
+        partial.replace(dest)
     except (OSError, RuntimeError, ValueError) as exc:
+        partial.unlink(missing_ok=True)
         log_buffer.log('Downloader', f'Failed to download {label}: {exc}')
-        return False
+        # Another thread may have finished the same file (Windows then refuses the replace)
+        return dest.exists()
     log_buffer.log('Downloader', f'Saved {label}: {dest.name}')
     return True

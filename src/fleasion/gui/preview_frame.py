@@ -18,7 +18,7 @@ _RADIUS = 11.0
 
 
 def _border_color(widget: QWidget, *, active: float) -> QColor:
-    idle = QColor(ThemeManager.panel_colors(widget.palette()).section_border)
+    idle = ThemeManager.block_outline(widget.palette())
     return mix_rgba(idle, widget.palette().color(QPalette.ColorRole.Highlight), active)
 
 

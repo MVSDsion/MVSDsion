@@ -227,7 +227,7 @@ class CardFrame(QFrame):
             path.addRoundedRect(rect, FRAME_RADIUS, FRAME_RADIUS)
             painter.fillPath(path, colors.section_background)
             highlight = self.palette().color(QPalette.ColorRole.Highlight)
-            painter.setPen(mix_rgba(QColor(colors.section_border), highlight, hover))
+            painter.setPen(mix_rgba(ThemeManager.block_outline(self.palette()), highlight, hover))
             painter.drawPath(path)
             painter.end()
             return
@@ -247,6 +247,8 @@ class CardFrame(QFrame):
             painter.fillPath(path, tint)
         # Enabled: the rim leans a little toward the accent (subtle, no glow)
         rim = mix_rgba(QColor(255, 255, 255), accent, 0.7) if active > 0.5 else None
+        if rim is None and not ThemeManager.glass_accent():
+            rim = accent  # a picked accent colors every outline, not just the buttons
         lit = existing_light(self)
         paint_glass(
             painter,
@@ -465,7 +467,7 @@ def fusion_page_qss(palette: QPalette) -> str:
         f'QLineEdit, QComboBox, QSpinBox {{ border: 1px solid {border}; border-radius: 10px; padding: 4px 8px; }}'
         f' QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {accent}; }}'
         f' QPushButton {{ border: 1px solid {border}; border-radius: 10px; padding: 6px 16px;'
-        ' background-color: palette(button); }}'
+        ' background-color: palette(button); }'
         f' QPushButton:hover {{ border-color: {accent}; }}'
         ' QPushButton:pressed { background-color: palette(mid); }'
         ' QComboBox::drop-down { border: none; width: 22px; }'

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,7 @@ from .storage import MVSDsionStore
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from types import ModuleType
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +101,10 @@ class MVSDsionService(SkinChoices, QObject):
     def _on_cache_deleted(self, ok: bool) -> None:
         if ok:
             self.mark_cache_cleared()
+            # The converted textures went with the cache; have them ready before Roblox asks
+            with self._prewarm_lock:
+                self._prewarmed.clear()
+            self._prewarm(self._applied_maps)
             return
         from ..utils import is_studio_running
 
@@ -310,7 +316,18 @@ class MVSDsionService(SkinChoices, QObject):
         def run() -> None:
             from ..proxy.addons.texture_stripper import router, textures
 
-            for value in todo:
+            failed = todo
+            for delay in (0, 5, 30):  # slow image hosts often answer the second time
+                if not failed:
+                    return
+                time.sleep(delay)
+                failed = attempt(failed, router, textures)
+            with self._prewarm_lock:
+                self._prewarmed.difference_update(failed)  # tried again on the next change
+
+        def attempt(values: list[str], router: ModuleType, textures: ModuleType) -> list[str]:
+            failed: list[str] = []
+            for value in values:
                 try:
                     if value.startswith(('http://', 'https://')):
                         done = router.prewarm_cdn_replacement(value)
@@ -324,8 +341,8 @@ class MVSDsionService(SkinChoices, QObject):
                     logger.exception('Prewarming %s failed', value)
                     done = False
                 if not done:
-                    with self._prewarm_lock:
-                        self._prewarmed.discard(value)  # tried again on the next change
+                    failed.append(value)
+            return failed
 
         threading.Thread(target=run, name='MVSDsionPrewarm', daemon=True).start()
 

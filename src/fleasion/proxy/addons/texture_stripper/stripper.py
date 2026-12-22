@@ -709,6 +709,13 @@ class TextureStripper:
         for key in (*maps[0], *maps[1], *maps[2], *maps[3], *self._filtered_replacements()):
             _add_prewarm_rule_key(key, asset_ids, type_ids)
 
+        # MVSDsion: the stream lists a texture's pack, never the texture a rule names.
+        # An unheld pack loads its original maps straight from the CDN
+        scraper = self._cache_scraper
+        if scraper is not None:
+            lookup = scraper.texpack_subasset_lookup
+            asset_ids.update([lookup[key][0] for key in asset_ids if key in lookup])
+
         def has_rule(asset: PrewarmAsset) -> bool:
             requested_type = (
                 AssetType.from_name(asset.requested_type) if asset.requested_type else None

@@ -190,15 +190,25 @@ def _texpack_lookup_file():  # noqa: ANN202 - Path, imported lazily
     return CONFIG_DIR / 'texpack_lookup.json'
 
 
+# Packs of MVSD's default skins, so a fresh install replaces them on the very first join
+_KNOWN_TEXPACKS: dict[int, tuple[int, int]] = {
+    13988316798: (13989586677, 0),
+    15193971710: (15193972564, 0),
+    15194062608: (15194063380, 0),
+    16960960552: (16960974319, 0),
+    115546104363473: (80269176302331, 0),
+}
+
+
 def _load_texpack_lookup() -> dict[int, tuple[int, int]]:
-    """Sub-asset -> (pack, slot) mappings learned in earlier runs (MVSDsion)."""
+    """Known sub-asset -> (pack, slot) mappings plus those learned in earlier runs (MVSDsion)."""
     try:
         data = _loads(_texpack_lookup_file().read_bytes())
     except (OSError, ValueError):
-        return {}
+        return dict(_KNOWN_TEXPACKS)
     if not isinstance(data, dict):
-        return {}
-    lookup: dict[int, tuple[int, int]] = {}
+        return dict(_KNOWN_TEXPACKS)
+    lookup = dict(_KNOWN_TEXPACKS)
     for key, value in data.items():
         if (
             isinstance(key, str) and key.isdigit()

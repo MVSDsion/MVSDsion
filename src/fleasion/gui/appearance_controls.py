@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QAbstractButton,
     QButtonGroup,
     QColorDialog,
+    QPushButton,
     QSizePolicy,
     QWidget,
 )
@@ -69,13 +70,12 @@ def choice_label(name: str) -> str:
     """Label a style, theme, or accent choice."""
     if name == 'Glass':
         return tr('settings.appearance.theme.glass')
+    if name == THEME_ACCENT:
+        return 'Glass (default)'  # MVSDsion: clear glass buttons
     return theme_label(name) or accent_label(name) or name
 
 
 def accent_tooltip(name: str) -> str:
-    if name == THEME_ACCENT:
-        theme = choice_label(ThemeManager.current_color_mode())
-        return tr('settings.appearance.accent_theme_named', theme=theme)
     if name == SYSTEM_ACCENT:
         return tr('settings.appearance.accent_system_named')
     return choice_label(name)
@@ -94,7 +94,9 @@ def swatch_color(name: str, *, custom_color: str = DEFAULT_CUSTOM_ACCENT) -> QCo
 
 def _swatch_letter(name: str) -> str:
     # Theme and System are marked with the first letter of their localized names
-    if name in {THEME_ACCENT, SYSTEM_ACCENT}:
+    if name == THEME_ACCENT:
+        return 'G'  # MVSDsion: the clear glass default
+    if name == SYSTEM_ACCENT:
         return choice_label(name)[:1].upper()
     return ''
 
@@ -245,6 +247,10 @@ class AccentSelector(QWidget):
             self._group.addButton(button)
             self._buttons[name] = button
             layout.add(button)
+        self._buttons['Ice'].hide()  # MVSDsion: older settings' name for the Glass default
+        pick = QPushButton('Any color…')
+        pick.clicked.connect(self._buttons[CUSTOM_ACCENT].click)
+        layout.add(pick)
         self.refresh_colors()
         self._group.buttonClicked.connect(self._selected)
         ThemeManager.events().changed.connect(self.refresh_colors)
@@ -285,6 +291,8 @@ class AccentSelector(QWidget):
         if resolved.startswith('#'):
             self.set_custom_color(resolved)
         selected = CUSTOM_ACCENT if resolved.startswith('#') else resolved
+        if selected == 'Ice':
+            selected = THEME_ACCENT
         self._buttons[selected].setChecked(True)
         self._selected_name = selected
         self._accent = resolved

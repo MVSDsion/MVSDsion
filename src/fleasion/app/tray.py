@@ -499,6 +499,8 @@ class SystemTray:
             group = QActionGroup(submenu)
             group.setExclusive(True)
             for name in choices:
+                if name == 'Ice':
+                    continue  # MVSDsion: older settings' name for the Glass default
                 text = name if name == 'Fusion' else choice_label(name)
                 action = QAction(text, submenu)
                 if key == 'accent':
@@ -758,7 +760,10 @@ class SystemTray:
         for actions, current in (
             (self.style_actions, self.app_config.settings.appearance_style),
             (self.color_mode_actions, self.app_config.settings.color_mode),
-            (self.accent_actions, self.app_config.settings.accent_color),
+            (
+                self.accent_actions,
+                'Theme' if ThemeManager.glass_accent() else self.app_config.settings.accent_color,
+            ),
         ):
             for name, action in actions.items():
                 action.setChecked(name == current or (name == 'Custom' and current.startswith('#')))

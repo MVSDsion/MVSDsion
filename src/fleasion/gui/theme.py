@@ -17,7 +17,13 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QColor, QPalette, QPixmapCache
 from PySide6.QtWidgets import QApplication, QColorDialog, QStyle, QWidget
 
-from fleasion.appearance import DEFAULT_ACCENT, accent_name, appearance_style, color_mode
+from fleasion.appearance import (
+    DEFAULT_ACCENT,
+    THEME_ACCENT,
+    accent_name,
+    appearance_style,
+    color_mode,
+)
 from fleasion.appearance.colors import apply_accent, luminance
 from fleasion.appearance.palettes import (
     ThemeColors,
@@ -258,6 +264,20 @@ class ThemeManager:
     @staticmethod
     def follows_system() -> bool:
         return ThemeManager._color_mode == 'System' and not ThemeManager._applying
+
+    @staticmethod
+    def glass_accent() -> bool:
+        """MVSDsion's default look: clear glass buttons. Older settings saved it as Ice."""
+        return ThemeManager._accent in {THEME_ACCENT, 'Ice'}
+
+    @staticmethod
+    def block_outline(palette: QPalette) -> QColor:
+        """Outline of cards and sections: the theme's own on Glass, the picked accent otherwise."""
+        if ThemeManager.glass_accent():
+            return QColor(ThemeManager.panel_colors(palette).section_border)
+        accent = QColor(palette.color(QPalette.ColorRole.Highlight))
+        accent.setAlpha(170)
+        return accent
 
     @staticmethod
     def system_accent_color() -> QColor:

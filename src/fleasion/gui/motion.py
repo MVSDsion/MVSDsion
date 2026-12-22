@@ -26,6 +26,7 @@ from PySide6.QtWidgets import QComboBox, QPushButton, QTabBar, QToolButton, QWid
 from shiboken6 import isValid
 
 from .glass_light import Light, existing_light, is_glass_surface, light_of
+from .theme import ThemeManager
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -316,12 +317,14 @@ def _paint_glass(button: QPushButton) -> None:
     radius = min(10.0, rect.height() / 2)
     path = QPainterPath()
     path.addRoundedRect(rect, radius, radius)
-    # Clear liquid glass: no solid fill, bright rim, sheen that follows the cursor
-    rim = palette.color(QPalette.ColorRole.Highlight) if button.isChecked() else None
+    # Clear liquid glass: no solid fill, bright rim, sheen that follows the cursor. A picked
+    # accent color tints it, and a chosen option (language, tab-like choices) always is tinted
+    tinted = not ThemeManager.glass_accent()
+    checked = button.isChecked()
+    rim = palette.color(QPalette.ColorRole.Highlight) if tinted or checked else None
     if rim is not None:
-        # A chosen option (language, tab-like choices) gets a soft accent fill, not just a rim
         tint = QColor(rim)
-        tint.setAlpha(70)
+        tint.setAlpha(70 + 60 * (tinted and checked))
         painter.fillPath(path, tint)
     paint_glass(painter, path, rect, palette, light=light, sheen=sheen, rim=rim)
     if state is not None:
@@ -447,17 +450,16 @@ class SlidingTabRail(QWidget):
         from .theme import ThemeManager
 
         palette = self.palette()
-        border = ThemeManager.panel_colors(palette).section_border.lighter(130)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        del border
         bounds = QRectF(self.rect()).adjusted(0.5, 1.5, -0.5, -4.5)
         frame = QPainterPath()
         frame.addRoundedRect(bounds, 14, 14)
         lit = existing_light(self._bar)
         hover = lit.hover if lit else 0.0
         sheen = (lit.x, lit.y) if lit else (0.5, 0.0)
-        paint_glass(painter, frame, bounds, palette, light=0.6 * hover, sheen=sheen, body=0.7)
+        rim = None if ThemeManager.glass_accent() else palette.color(QPalette.ColorRole.Highlight)
+        paint_glass(painter, frame, bounds, palette, light=0.6 * hover, sheen=sheen, body=0.7, rim=rim)
         if lit is not None:
             lit.paint_pulses(painter, frame, bounds, 0.7)
         if not self._pill.isNull():
