@@ -24,6 +24,9 @@ MACOS_PROXY_BACKEND_PORT = 58443
 # MVSDsion uses its own Windows backend port so it never collides with Fleasion
 WINDOWS_ENV_PROXY_BACKEND_PORT = 58445
 MACOS_PROXY_HELPER_CONTROL_PORT = 58444
+# MVSDsion: bootstrappers keep their own Roblox installs at
+# %LOCALAPPDATA%\<name>\Versions\version-*; scanned next to Roblox's own folder
+WINDOWS_BOOTSTRAPPER_NAMES = ('Bloxstrap', 'Fishstrap', 'Voidstrap', 'Froststrap')
 STRIPPABLE_ASSET_TYPES = {'TexturePack'}
 
 # Icon

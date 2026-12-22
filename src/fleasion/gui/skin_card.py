@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QRectF, Qt
-from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPalette, QPixmap
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from .default_badge import DefaultBadge
@@ -33,6 +34,33 @@ def access_text(block: SkinBlock) -> str:
 
 def _escape(text: str) -> str:
     return text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+
+def _star_icon(color: QColor, *, filled: bool, size: int, ratio: float) -> QIcon:
+    """A five-point star centered by its bounding box (a font glyph sits off-center)."""
+    pixmap = QPixmap(round(size * ratio), round(size * ratio))
+    pixmap.setDevicePixelRatio(ratio)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    path = QPainterPath()
+    for point in range(10):
+        radius = size * (0.5 if point % 2 == 0 else 0.21)
+        angle = math.radians(-90 + point * 36)
+        if point == 0:
+            path.moveTo(radius * math.cos(angle), radius * math.sin(angle))
+        else:
+            path.lineTo(radius * math.cos(angle), radius * math.sin(angle))
+    path.closeSubpath()
+    center = path.boundingRect().center()
+    path.translate(size / 2 - center.x(), size / 2 - center.y())
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if filled:
+        painter.fillPath(path, color)
+    else:
+        painter.setPen(QPen(color, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.drawPath(path)
+    painter.end()
+    return QIcon(pixmap)
 
 
 
@@ -255,9 +283,14 @@ class SkinCard(CardFrame):
 
     def update_star(self) -> None:
         pinned = self._tab.service.is_favourite(self.block.key)
-        self.star.setText('★' if pinned else '☆')
+        accent = self.palette().color(QPalette.ColorRole.Highlight).lighter(125)
+        self.star.setText('')
+        self.star.setIcon(
+            _star_icon(accent if pinned else QColor('white'), filled=pinned, size=16, ratio=self.devicePixelRatioF())
+        )
+        self.star.setIconSize(QSize(16, 16))
         self.star.setToolTip('Unpin' if pinned else 'Pin to the top')
-        accent = self.palette().color(QPalette.ColorRole.Highlight).lighter(125).name()
+        accent = accent.name()
         # ID selector: the Glass/theme stylesheets would otherwise restyle this round button
         self.star.setStyleSheet(
             'QPushButton#mvsdsionStar { background-color: rgba(0, 0, 0, 150); border: none;'

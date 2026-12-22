@@ -1140,7 +1140,9 @@ class ReplacerConfigWindow(QDialog):
         self._install_tab('miscellaneous', self._rando_stuff_tab)
         # MVSDsion shows Fleasion's Account Manager card in its own Accounts tab
         accounts = self._mvsdsion_accounts_page.body
-        accounts.addWidget(self._rando_stuff_tab.take_account_manager_section())
+        from .accounts_page import build_accounts_page
+
+        build_accounts_page(accounts, self._rando_stuff_tab)
         accounts.addStretch(1)
         if self.proxy_master is not None:
             self.proxy_master.register_module_interceptor(self._rando_stuff_tab)

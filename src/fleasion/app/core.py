@@ -406,6 +406,15 @@ def run_application() -> None:
     set_language(app_config.settings.language)
     apply_language_direction(app)
     ThemeManager.follow(app_config.settings)
+    # MVSDsion's glass buttons, smooth scrolling and dialog fades, before any
+    # window opens: first-time setup otherwise showed plain Fleasion controls
+    from ..gui.grow_pop import install_dialog_fade
+    from ..gui.motion import install_button_pop
+    from ..gui.smooth_scroll import install_smooth_scroll
+
+    install_button_pop(app)
+    install_smooth_scroll(app)
+    install_dialog_fade(app)
     if sys.platform.startswith('linux'):
         restore_legacy_blur()
         platform_linux.set_rosemary_paths(

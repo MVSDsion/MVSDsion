@@ -2454,6 +2454,14 @@ def _resolve_roblox_player_exe_for_launch() -> Path | None:
         f'Program Files Roblox\\Versions scan: found {len(pf_candidates)} player executable(s) '
         f'under {pf_versions}'
     )
+    # 4b) MVSDsion: bootstrapper installs, below Roblox's own folder
+    from fleasion.utils.paths import WINDOWS_BOOTSTRAPPER_NAMES  # at use: tests stub this module
+    for name in WINDOWS_BOOTSTRAPPER_NAMES:
+        found = _scan_for_player_exes(LOCAL_APPDATA / name / 'Versions', 1)
+        for exe_path in found:
+            _add(exe_path, 230, f'{name}\\Versions scan')
+        if found:
+            diagnostics.append(f'{name}\\Versions scan: found {len(found)} player executable(s)')
 
     # 5) Previously discovered install directories. These are validated when
     # loaded and are especially useful for non-standard/bootstrapper installs.

@@ -140,6 +140,9 @@ class RouteTable:
     def __init__(self) -> None:
         self.lock = Lock()
         self.generation = 0
+        # MVSDsion: grows with the enabled replacements (see size_for), so routes
+        # for a large skin set are never evicted before Roblox uses them
+        self.limit = STICKY_ROUTE_LIMIT
 
         # Queued per request, keyed by ``batchId_requestId``
         self.pending: dict[str, PendingValue] = {}
@@ -291,7 +294,7 @@ class RouteTable:
 
     def remember_synthetic_locked(self, url: str, value: PendingValue) -> None:
         self.synthetic[url] = value
-        while len(self.synthetic) > SYNTHETIC_ROUTE_LIMIT:
+        while len(self.synthetic) > max(SYNTHETIC_ROUTE_LIMIT, self.limit):
             self.synthetic.popitem(last=False)
 
     def remember_synthetic(self, url: str, value: PendingValue) -> None:
@@ -325,10 +328,15 @@ class RouteTable:
 
     def trim_sticky_locked(self) -> None:
         """Bound original-URL routes that are no longer consumed on use."""
-        _trim_oldest(self.local_redirects, STICKY_ROUTE_LIMIT)
-        _trim_oldest(self.cdn_redirects, STICKY_ROUTE_LIMIT)
-        _trim_oldest(self.filtered_cdn_routes, STICKY_ROUTE_LIMIT)
-        _trim_oldest(self.anim_rig_local, STICKY_ROUTE_LIMIT)
+        _trim_oldest(self.local_redirects, self.limit)
+        _trim_oldest(self.cdn_redirects, self.limit)
+        _trim_oldest(self.filtered_cdn_routes, self.limit)
+        _trim_oldest(self.anim_rig_local, self.limit)
+
+    def size_for(self, replacement_count: int) -> None:
+        """Keep room for every enabled replacement: a TexturePack one fills up to four slot URLs."""
+        with self.lock:
+            self.limit = max(STICKY_ROUTE_LIMIT, replacement_count * 4)
 
     #
     # Lookups from CDN requests

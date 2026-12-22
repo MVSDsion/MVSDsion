@@ -105,6 +105,7 @@ class TextureStripper:
         # Routes are dropped once the replacement maps are rebuilt
         self._seen = replacements.current()
         self._seen_generation = replacements.generation
+        self.routes.size_for(sum(len(part) for part in self._seen.maps))
 
         # An explicit FLEASION_ASSET_SYNTHETIC_CDN always wins over the client default
         self._synthetic_cdn_override = _env_flag('FLEASION_ASSET_SYNTHETIC_CDN')
@@ -158,6 +159,7 @@ class TextureStripper:
         if snapshot is not self._seen:
             self.reset_routes('replacement configuration changed')
             self._seen = snapshot
+            self.routes.size_for(sum(len(part) for part in snapshot.maps))
         self._seen_generation = generation
         return snapshot
 

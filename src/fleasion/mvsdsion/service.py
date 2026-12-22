@@ -75,6 +75,8 @@ class MVSDsionService(SkinChoices, QObject):
         )
         self._applied_signature: tuple[object, ...] = ()
         self._applied_maps: ReplacementMaps = ({}, {}, {})
+        self._prewarmed: set[str] = set()
+        self._prewarm_lock = threading.Lock()
         self._timer = QTimer(self)
         self._timer.setInterval(AUTO_SYNC_INTERVAL_MS)
         self._timer.timeout.connect(self.sync_now)  # pyright: ignore[reportUnknownMemberType]
@@ -114,6 +116,7 @@ class MVSDsionService(SkinChoices, QObject):
     def start(self) -> None:
         """Sync at start (unless the last sync is very recent) and then every 15 minutes."""
         self._timer.start()
+        self._prewarm(self._applied_maps)
         if self._seconds_since_sync() < STARTUP_SYNC_SKIP_SECONDS:
             self._set_status(f'Up to date ({len(self._snapshot.skins)} skins)', ok=True)
             return
@@ -281,6 +284,7 @@ class MVSDsionService(SkinChoices, QObject):
         """Hand the current choices to the proxy."""
         self._applied_signature = self._live_signature()
         self._applied_maps = self.pending_maps()
+        self._prewarm(self._applied_maps)
         for callback in self._dirty_callbacks:
             try:
                 callback()
@@ -288,6 +292,42 @@ class MVSDsionService(SkinChoices, QObject):
                 logger.exception('MVSDsion replacement invalidation failed')
         self.replacements_changed.emit()
         self.cache_pending_changed.emit(self.cache_pending)
+
+    def _prewarm(self, maps: ReplacementMaps) -> None:
+        """Download and convert enabled skin textures before Roblox asks for them.
+
+        Doing it on Roblox's request took long enough on slow image hosts that
+        Roblox gave up and showed the original skin (only quick parts, like the
+        inventory picture, came through).
+        """
+        _ids, cdn, local = maps
+        with self._prewarm_lock:
+            todo = [value for value in (*cdn.values(), *local.values()) if value not in self._prewarmed]
+            self._prewarmed.update(todo)
+        if not todo:
+            return
+
+        def run() -> None:
+            from ..proxy.addons.texture_stripper import router, textures
+
+            for value in todo:
+                try:
+                    if value.startswith(('http://', 'https://')):
+                        done = router.prewarm_cdn_replacement(value)
+                    else:
+                        # Only images become TexturePack maps; meshes are routed as they are
+                        inner = value.lower().removesuffix('.mvsenc')
+                        if any(inner.endswith(ext) for ext in router.PREWARM_IMAGE_EXTENSIONS):
+                            textures.convert_texpack_local(value, map_index=None)
+                        done = True
+                except Exception:  # noqa: BLE001 - prewarming is only a speed-up
+                    logger.exception('Prewarming %s failed', value)
+                    done = False
+                if not done:
+                    with self._prewarm_lock:
+                        self._prewarmed.discard(value)  # tried again on the next change
+
+        threading.Thread(target=run, name='MVSDsionPrewarm', daemon=True).start()
 
     # Replacement maps (what the proxy uses)
 

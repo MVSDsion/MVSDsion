@@ -29,6 +29,7 @@ lazy import winreg  # pyright: ignore[reportMissingModuleSource]
 
 from PySide6.QtCore import QObject, Signal
 
+from fleasion.utils.paths import WINDOWS_BOOTSTRAPPER_NAMES
 from fleasion.utils import (
     CONFIG_DIR,
     LOCAL_APPDATA,
@@ -420,6 +421,11 @@ def _find_roblox_dirs() -> list[Path]:
     local_versions = LOCAL_APPDATA / 'Roblox' / 'Versions'
     for d in _scan_for_exe(local_versions, 1):
         _add(d)
+
+    # 5b. MVSDsion: bootstrapper installs (Bloxstrap, Fishstrap, Voidstrap, Froststrap)
+    for name in WINDOWS_BOOTSTRAPPER_NAMES:
+        for d in _scan_for_exe(LOCAL_APPDATA / name / 'Versions', 1):
+            _add(d)
 
     # 6. Live running Roblox Player install directory
     running_player = get_roblox_player_exe_path()

@@ -81,6 +81,8 @@ def convert_texpack_local(local_path: str, map_index: int | None = None) -> str:
     KTX2 file a mip chain, and any other image is converted.
     """
     path = Path(local_path)
+    if path.name.lower().endswith('.mvsenc'):
+        return _convert_sealed(path, map_index)
     try:
         with dynamic_boundary:
             converted = conversions.texture_ktx2(path, mipmap_mode(map_index))
@@ -100,6 +102,34 @@ def convert_texpack_local(local_path: str, map_index: int | None = None) -> str:
         f'slot={slot_label(map_index)}',
     )
     return str(converted)
+
+
+def _convert_sealed(path: Path, map_index: int | None) -> str:
+    """KTX2 of an encrypted MVSDsion recolor, kept encrypted too; the input on failure.
+
+    A TexturePack slot needs KTX2, and libfleasion can't read the sealed file.
+    Keyed by content: a recolor keeps its file name when its color changes.
+    """
+    from fleasion.mvsdsion import secure_files
+
+    if secure_files.inner_suffix(path) in {'.ktx', '.ktx2'}:
+        return str(path)
+    data = secure_files.read_path(path)
+    if not data:
+        return str(path)
+    mode = mipmap_mode(map_index)
+    name = f'ktx2:{hashlib.sha256(data).hexdigest()}:{mode}'
+    sealed = secure_files.path_for(name, '.ktx2')
+    if not sealed.exists():
+        try:
+            with dynamic_boundary:
+                ktx2 = texture.image_to_ktx2(data, mipmap_mode=mode)
+        except BEST_EFFORT_ERRORS as exc:
+            log_buffer.log('TexPackTrace', f'Sealed recolor KTX2 conversion failed for {path.name}: {exc}')
+            return str(path)
+        sealed = secure_files.write(name, ktx2, '.ktx2')
+    log_buffer.log('TexPackTrace', f'Sealed recolor as KTX2: {sealed.name} slot={slot_label(map_index)}')
+    return str(sealed)
 
 
 #

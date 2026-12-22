@@ -2038,15 +2038,26 @@ class RandoStuffTab(QWidget):
 
                 self._on_main(_mark)
 
-    def take_account_manager_section(self) -> QWidget:
-        """Detach the Account Manager card so MVSDsion can show it in its own tab."""
-        section = self._account_manager_section
-        parent = section.parentWidget()
-        layout = parent.layout() if parent is not None else None
-        if layout is not None:
-            layout.removeWidget(section)
-        section.setParent(None)
-        return section
+    def take_account_controls(self) -> dict[str, QWidget]:
+        """Hand the Account Manager's controls to MVSDsion's Accounts tab, which lays them out.
+
+        The widgets keep their signal wiring; only their place changes. The now
+        empty Fleasion card is hidden.
+        """
+        self._account_manager_section.setVisible(False)
+        return {
+            'list': self._account_list,
+            'selected': self._selected_label,
+            'game_link': self._private_server_input,
+            'subplace': self._subplace_id_input,
+            'job_id': self._job_id_input,
+            'follow_input': self._follow_user_input,
+            'follow': self._follow_user_btn,
+            'add': self._add_acct_btn,
+            'import': self._import_browser_btn,
+            'launch': self._launch_acct_btn,
+            'switch': self._switch_acct_btn,
+        }
 
     def _populate_account_list(self) -> None:
         self._account_list.clear()

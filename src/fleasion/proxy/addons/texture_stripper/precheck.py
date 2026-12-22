@@ -31,9 +31,11 @@ if TYPE_CHECKING:
 
     from .scraper import CacheScraperLike
 
-_NETWORK_RETRY_BASE_SECONDS: Final = 120.0
-_NETWORK_RETRY_MAX_SECONDS: Final = 15 * 60.0
-_HTTP_RETRY_SECONDS: Final = 15 * 60.0
+# MVSDsion: a skin whose target failed once stays on the original asset until
+# the retry, so retry within a minute instead of 2-15 minutes
+_NETWORK_RETRY_BASE_SECONDS: Final = 20.0
+_NETWORK_RETRY_MAX_SECONDS: Final = 120.0
+_HTTP_RETRY_SECONDS: Final = 60.0
 
 _ANIMATION_EXTENSIONS: Final = frozenset({'.rbxm', '.rbxmx'})
 

@@ -58,10 +58,10 @@ def paragraph(*, bold: bool = False) -> QLabel:
 
 
 def card(layout: QLayout) -> QFrame:
-    """A raised panel holding ``layout``; Glass paints it as a frosted pane."""
-    frame = QFrame()
-    frame.setFrameShape(QFrame.Shape.StyledPanel)
-    frame.setFrameShadow(QFrame.Shadow.Raised)
+    """A rounded MVSDsion card holding ``layout``, like the dashboard's sections."""
+    from fleasion.gui.mvsdsion_common import CardFrame
+
+    frame = CardFrame()
     layout.setContentsMargins(*CARD_MARGINS)
     frame.setLayout(layout)
     return frame

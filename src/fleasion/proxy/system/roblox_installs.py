@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from fleasion.utils.linux.client_registry import LinuxClientInstallation
 
 
+from fleasion.utils.paths import WINDOWS_BOOTSTRAPPER_NAMES
 from fleasion.utils import (
     LOCAL_APPDATA,
     ROBLOX_PROCESS,
@@ -278,6 +279,11 @@ def find_roblox_dirs(*, include_studio: bool = True) -> list[Path]:
     for d in _scan_for_exe(LOCAL_APPDATA / 'Roblox' / 'Versions', 1):
         roblox_found += 1
         _add(d, 'AppData Roblox\\Versions')
+    # MVSDsion: bootstrapper installs, also when another app handles roblox-player links
+    for name in WINDOWS_BOOTSTRAPPER_NAMES:
+        for d in _scan_for_exe(LOCAL_APPDATA / name / 'Versions', 1):
+            roblox_found += 1
+            _add(d, f'AppData {name}\\Versions')
     log_buffer.log(
         'Certificate',
         f'  AppData Roblox\\Versions: {int((time.perf_counter() - t) * 1000)} ms ({roblox_found} found)',

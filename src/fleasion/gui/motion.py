@@ -318,6 +318,11 @@ def _paint_glass(button: QPushButton) -> None:
     path.addRoundedRect(rect, radius, radius)
     # Clear liquid glass: no solid fill, bright rim, sheen that follows the cursor
     rim = palette.color(QPalette.ColorRole.Highlight) if button.isChecked() else None
+    if rim is not None:
+        # A chosen option (language, tab-like choices) gets a soft accent fill, not just a rim
+        tint = QColor(rim)
+        tint.setAlpha(70)
+        painter.fillPath(path, tint)
     paint_glass(painter, path, rect, palette, light=light, sheen=sheen, rim=rim)
     if state is not None:
         state.paint_pulses(painter, path, rect)

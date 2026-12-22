@@ -8,7 +8,8 @@ from typing import Final, override
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QGridLayout, QLabel
 
-from fleasion.localization import tr, verbatim
+from fleasion.localization import verbatim
+from fleasion.utils import APP_NAME
 
 from .page import SetupPage, card, paragraph
 
@@ -53,22 +54,24 @@ class GuidePage(SetupPage):
 
     @override
     def translate(self) -> None:
-        self.set_heading(tr('onboarding.guide.title'), tr('onboarding.guide.intro'))
-
+        # MVSDsion's own workflow (Fleasion's Replacer steps name tabs MVSDsion hides);
+        # English like the rest of MVSDsion's own pages
+        self.set_heading(
+            verbatim(f'Welcome to {APP_NAME}'),
+            verbatim('New looks for your weapons in MVSD. Only you see them; other players see the normal weapons.'),
+        )
         self.find_asset.setText(
-            tr(
-                'onboarding.guide.find',
-                replacer=_control(tr('ui.gui.replacer_config.replacer')),
-                games=_control(tr('ui.gui.replacer_config.scraped_games')),
-            )
+            verbatim(f'Press {_control("Sync")} at the bottom to load the newest skins from the website.')
         )
         self.replace_asset.setText(
-            tr(
-                'onboarding.guide.replace',
-                add=_control(tr('replacer.rules.add_new')),
-                default=_control(verbatim('Default')),
+            verbatim(
+                f'In {_control("Skins")}, click {_control("Enable")} on the skins you want. '
+                'The small picture on a skin chooses which version of the weapon it replaces.'
             )
         )
         self.clear_cache.setText(
-            tr('onboarding.guide.clear', cache=_control(tr('ui.gui.delete_cache.clear_cache')))
+            verbatim(
+                f'Close Roblox, press {_control("Clear Cache")}, then join MVSD. '
+                f'Keep {APP_NAME} open while you play.'
+            )
         )

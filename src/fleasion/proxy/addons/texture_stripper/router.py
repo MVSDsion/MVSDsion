@@ -23,6 +23,32 @@ if TYPE_CHECKING:
     from .routes import PendingValue, RouteTable
 
 
+def cdn_cache_path(cdn_url: str) -> Path:
+    """Where a CDN replacement is downloaded to; shared by routing and prewarming."""
+    ext = Path(urlparse(cdn_url).path).suffix.lower()
+    url_hash = hashlib.md5(cdn_url.encode(), usedforsecurity=False).hexdigest()
+    return APP_CACHE_DIR / f'{url_hash}{ext}'
+
+
+PREWARM_IMAGE_EXTENSIONS = frozenset({'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tga'})
+
+
+def prewarm_cdn_replacement(cdn_url: str) -> bool:
+    """Download a CDN replacement now and, for an image, make its color-slot KTX2 too.
+
+    MVSDsion: routing does both while Roblox waits for the asset. A skin hosted
+    on a slow image site took ~16 s, past Roblox's patience, so the original
+    texture loaded instead. Done ahead, routing finds both files on disk.
+    """
+    path = cdn_cache_path(cdn_url)
+    if not download_remote_file(cdn_url, path, 'prewarmed replacement'):
+        return False
+    if path.suffix in PREWARM_IMAGE_EXTENSIONS:
+        # shortcut: only the color slot's mip mode, the slot skins replace; others convert on use
+        textures.convert_texpack_local(str(path), map_index=None)
+    return True
+
+
 class EntryRouter:
     """Queue local and CDN replacement routes in a route table."""
 
@@ -44,9 +70,8 @@ class EntryRouter:
         map_index: int | None = None,
     ) -> None:
         """Queue a CDN URL replacement, downloading it when it needs converting."""
-        ext = Path(urlparse(cdn_url).path).suffix.lower()
-        url_hash = hashlib.md5(cdn_url.encode(), usedforsecurity=False).hexdigest()
-        local_cache = APP_CACHE_DIR / f'{url_hash}{ext}'
+        local_cache = cdn_cache_path(cdn_url)
+        ext = local_cache.suffix
         if is_texpack:
             log_buffer.log(
                 'TexPackTrace',
