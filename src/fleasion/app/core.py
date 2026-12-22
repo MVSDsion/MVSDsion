@@ -785,8 +785,10 @@ def run_application() -> None:
         window = tray.dashboard_window
         if found is None or update_toast_shown or window is None or not window.isVisible():
             return
-        central = window.centralWidget() or window
+        from ..gui.toast import toast_host
         from ..gui.update_toast import UpdateToast
+
+        central = toast_host(window)  # the dashboard is a QDialog: no centralWidget()
 
         update_toast_shown['toast'] = UpdateToast(central, found.tag, found.html_url, found.asset_url)
 
