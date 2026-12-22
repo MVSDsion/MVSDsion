@@ -72,7 +72,7 @@ def from_cache(asset_id: str) -> bytes | None:
 
 def _session_headers() -> dict[str, str] | None:
     try:
-        from ..utils.roblox_auth import get_roblosecurity
+        from ..utils.roblox.auth import get_roblosecurity
 
         cookie = get_roblosecurity()
     except Exception:  # noqa: BLE001 - no usable session on this PC

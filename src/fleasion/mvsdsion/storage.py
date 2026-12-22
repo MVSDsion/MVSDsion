@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import cast
 
 from ..utils.paths import CONFIG_DIR
-from ..utils.secure_tokens import decrypt_token, encrypt_token
+from ..utils.security.secure_tokens import decrypt_token, encrypt_token
 from .models import (
     KEY_PATTERN,
     USER_ID_PATTERN,

@@ -22,7 +22,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..utils.paths import CONFIG_DIR
-from ..utils.secure_tokens import decrypt_token, encrypt_token
+from ..utils.security.secure_tokens import decrypt_token, encrypt_token
 
 logger = logging.getLogger(__name__)
 
