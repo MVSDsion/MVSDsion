@@ -51,6 +51,22 @@ def prewarm_cdn_replacement(cdn_url: str) -> bool:
     return True
 
 
+def cdn_route(
+    cdn_url: str, *, is_texpack: bool = False, map_index: int | None = None
+) -> tuple[RouteAction, str]:
+    """Serve a CDN picture from its download when there is one, else redirect to its host.
+
+    MVSDsion: a redirect makes Roblox fetch the picture from the image host itself,
+    and the original skin stays whenever that host is slow or unreachable.
+    """
+    path = cdn_cache_path(cdn_url)
+    if path.suffix not in PREWARM_IMAGE_EXTENSIONS or not path.is_file():
+        return RouteAction.CDN, cdn_url
+    if is_texpack:
+        return RouteAction.LOCAL, textures.convert_texpack_local(str(path), map_index=map_index)
+    return RouteAction.LOCAL, str(path)
+
+
 class EntryRouter:
     """Queue local and CDN replacement routes in a route table."""
 
@@ -114,8 +130,10 @@ class EntryRouter:
                 map_index=map_index,
             )
         else:
-            self._routes.queue(request_key, (RouteAction.CDN, cdn_url))
-            log_buffer.log('CDN', f'Queued CDN redirect for {asset_id}')
+            route = cdn_route(cdn_url)
+            self._routes.queue(request_key, route)
+            how = 'downloaded picture' if route[0] is RouteAction.LOCAL else 'CDN redirect'
+            log_buffer.log('CDN', f'Queued {how} for {asset_id}')
 
     def _route_downloaded_obj(
         self, request_key: str, cdn_url: str, local_cache: Path, *, is_solidmodel: bool

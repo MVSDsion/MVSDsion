@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import sys
 from collections.abc import Mapping
 from functools import cached_property
 from typing import TYPE_CHECKING, NamedTuple, TypeIs
@@ -24,13 +26,43 @@ def _is_object_list(value: object) -> TypeIs[list[object]]:
     return isinstance(value, list)
 
 
+# MVSDsion: Windows and Linux builds are published as releases of their own, with tags such
+# as 'v2.4.2-Linux', and the file name carries the version that was really built
+_PLATFORM_TAG = re.compile(r'-(windows|linux|macos)$', re.IGNORECASE)
+_ASSET_NAME = re.compile(r'-v?(\d[^-]*)-(windows\.exe|linux)$', re.IGNORECASE)
+
+
+def _is_platform_asset(name: str) -> bool:
+    """Whether a release file is the program for this operating system."""
+    lowered = name.lower()
+    if sys.platform.startswith('linux'):
+        return lowered.endswith('-linux')
+    return sys.platform == 'win32' and lowered.endswith('.exe')
+
+
+def _release_version(tag: str, asset_name: str) -> Version | None:
+    """The version a release installs: its file's if named, else the tag's.
+
+    Build metadata such as ``+gabcdef0`` is dropped, or every install of a beta
+    would be offered that same beta again.
+    """
+    named = _ASSET_NAME.search(asset_name)
+    for text in (named.group(1) if named else '', _PLATFORM_TAG.sub('', tag.strip())):
+        try:
+            return Version(Version(text).public)
+        except InvalidVersion:
+            continue
+    return None
+
+
 class ReleaseCandidate(NamedTuple):
     """A parsed GitHub release eligible for an application update."""
 
     version: Version
     tag: str
     html_url: str
-    asset_url: str = ''  # Direct download URL of the Windows .exe, if the release has one
+    asset_url: str = ''  # Direct download URL of this system's program, if the release has one
+    is_prerelease: bool = False
 
 
 class UpdateResolver:
@@ -45,7 +77,10 @@ class UpdateResolver:
         repository_url: str,
         *,
         timeout: int = 10,
+        offer_prereleases: bool = False,
     ) -> None:
+        # MVSDsion: a stable install hears about betas too, marked as such
+        self.offer_prereleases = offer_prereleases
         self.current_version = current_version
         self.repository_url = repository_url.rstrip('/')
         self.timeout = timeout
@@ -111,7 +146,11 @@ class UpdateResolver:
     @cached_property
     def release_api(self) -> str:
         """Return the minimal GitHub API endpoint needed by the current channel."""
-        return self.releases_api if self.prerelease_channel else self.latest_release_api
+        return self.releases_api if self._reads_release_list else self.latest_release_api
+
+    @property
+    def _reads_release_list(self) -> bool:
+        return self.prerelease_channel or self.offer_prereleases
 
     def _release_candidate(
         self,
@@ -130,32 +169,37 @@ class UpdateResolver:
         if not isinstance(tag, str):
             return None
 
-        try:
-            candidate = Version(tag)
-        except InvalidVersion:
-            return None
-        if candidate <= current:
+        asset_name, asset_url, has_programs = self._platform_asset(release)
+        if has_programs and not asset_url:
+            return None  # published for another operating system only
+        candidate = _release_version(tag, asset_name)
+        if candidate is None or candidate <= current:
             return None
 
         html_value = release.get('html_url')
         html_url = html_value.strip() if isinstance(html_value, str) else ''
-        asset_url = ''
-        assets = release.get('assets')
-        if _is_object_list(assets):
-            for asset in assets:
-                if not _is_object_mapping(asset):
-                    continue
-                name = asset.get('name')
-                url = asset.get('browser_download_url')
-                if isinstance(name, str) and name.lower().endswith('.exe') and isinstance(url, str):
-                    asset_url = url.strip()
-                    break
         return ReleaseCandidate(
             version=candidate,
             tag=tag,
             html_url=html_url or self.releases_page,
             asset_url=asset_url,
+            is_prerelease=candidate.is_prerelease or release.get('prerelease') is True,
         )
+
+    @staticmethod
+    def _platform_asset(release: Mapping[object, object]) -> tuple[str, str, bool]:
+        """This system's program in a release as (name, URL), and whether it has any files."""
+        assets = release.get('assets')
+        if not _is_object_list(assets):
+            return '', '', False
+        for asset in assets:
+            if not _is_object_mapping(asset):
+                continue
+            name = asset.get('name')
+            url = asset.get('browser_download_url')
+            if isinstance(name, str) and isinstance(url, str) and _is_platform_asset(name):
+                return name, url.strip(), True
+        return '', '', bool(assets)
 
     def select_update(self, release_data: object) -> ReleaseCandidate | None:
         """Select the highest eligible release for the installed update channel."""
@@ -163,7 +207,7 @@ class UpdateResolver:
         if current is None:
             return None
 
-        prerelease_channel = current.is_prerelease or current.is_devrelease
+        follows_prereleases = current.is_prerelease or current.is_devrelease
         releases: Sequence[object]
         if _is_object_mapping(release_data):
             releases = (release_data,)
@@ -179,13 +223,16 @@ class UpdateResolver:
             candidate = self._release_candidate(
                 current,
                 release,
-                prerelease_channel=prerelease_channel,
+                prerelease_channel=follows_prereleases or self.offer_prereleases,
             )
             if candidate is not None:
                 candidates.append(candidate)
         if not candidates:
             return None
 
+        # A stable install gets a newer stable release before any beta
+        if not follows_prereleases:
+            candidates = [c for c in candidates if not c.is_prerelease] or candidates
         return max(candidates, key=lambda candidate: candidate.version)
 
     def check(self) -> ReleaseCandidate | None:
@@ -196,7 +243,7 @@ class UpdateResolver:
                 timeout=self.timeout,
                 headers={'Accept': 'application/vnd.github+json'},
                 params=(
-                    {'per_page': self.PRERELEASE_PAGE_SIZE} if self.prerelease_channel else None
+                    {'per_page': self.PRERELEASE_PAGE_SIZE} if self._reads_release_list else None
                 ),
             )
             response.raise_for_status()

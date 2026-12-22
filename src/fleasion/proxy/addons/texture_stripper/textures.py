@@ -74,6 +74,19 @@ def _is_remote(value: object) -> bool:
 #
 
 
+def is_color_only(asset_id: AssetKey, map_index: int, *maps: Mapping[AssetKey, str]) -> bool:
+    """Whether a file rule for the whole pack leaves this map alone.
+
+    MVSDsion: a picture for a TexturePack ID is its Color map; the other maps
+    stay the originals unless a rule names their own slot.
+    """
+    return (
+        map_index != 0
+        and any(asset_id in rules for rules in maps)
+        and not any(f'{asset_id}:{map_index}' in rules for rules in maps)
+    )
+
+
 def convert_texpack_local(local_path: str, map_index: int | None = None) -> str:
     """Return a KTX2 version of a local TexturePack map, or the input on failure.
 

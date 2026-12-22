@@ -779,7 +779,9 @@ def run_application() -> None:
 
     def _check_for_update() -> None:
         try:
-            found = UpdateResolver(APP_VERSION, app_update_repo()).check()
+            found = UpdateResolver(
+                APP_VERSION, app_update_repo(), offer_prereleases=True
+            ).check()
         except Exception:  # noqa: BLE001 - a background check must never crash startup
             return
         if found is not None:
@@ -799,7 +801,7 @@ def run_application() -> None:
 
         central = toast_host(window)  # the dashboard is a QDialog: no centralWidget()
 
-        update_toast_shown['toast'] = UpdateToast(central, found.tag, found.html_url, found.asset_url)
+        update_toast_shown['toast'] = UpdateToast(central, found)
 
     update_toast_timer = QTimer(app)
     update_toast_timer.setInterval(1500)

@@ -17,6 +17,7 @@ from fleasion.utils import log_buffer
 from fleasion.utils.formats.json_types import as_json_object
 
 from . import entries, textures
+from .router import cdn_route
 from .routes import RouteAction
 from .synthetic import DEFAULT_CDN_HOST, synthetic_cdn_path, trusted_cdn_host
 
@@ -165,6 +166,10 @@ class BatchResponse:
                 )
                 return
 
+        # MVSDsion: a rule for the whole pack is its Color map only, as in the request
+        if textures.is_color_only(asset_id, map_index, self.local, self.cdn):
+            return
+
         # An exact asset rule beats a wildcard or type rule here too
         keys = [
             f'{asset_id}:{map_index}',
@@ -183,8 +188,10 @@ class BatchResponse:
                 f'(key={local_key}, slot={map_index}, file={Path(local_path).name})',
             )
         elif cdn_key is not None:
-            target = self.cdn[cdn_key]
-            if not self._issue_synthetic(item, RouteAction.CDN, target, request, map_index):
+            kind, target = cdn_route(self.cdn[cdn_key], is_texpack=True, map_index=map_index)
+            if kind is RouteAction.LOCAL:
+                self._serve_local(item, request, base_urls, target, map_index)
+            elif not self._issue_synthetic(item, kind, target, request, map_index):
                 self._routes.cdn_redirects.update(dict.fromkeys(base_urls, target))
             log_buffer.log(
                 'CDN', f'Will redirect {base_urls[0][:60]}... (key={cdn_key}, slot={map_index})'

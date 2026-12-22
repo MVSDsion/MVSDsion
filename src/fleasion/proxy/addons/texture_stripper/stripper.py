@@ -38,7 +38,7 @@ from .batch_response import BatchResponse
 from .boundary import BEST_EFFORT_ERRORS
 from .precheck import ReplacementPrecheck
 from .removals import RemovalLog, removed_response_items
-from .router import EntryRouter
+from .router import EntryRouter, cdn_route
 from .routes import RouteAction, RouteTable, as_cdn_match
 from .rules import BatchRules
 from .synthetic import (
@@ -471,7 +471,9 @@ class TextureStripper:
             if key in local_replacements:
                 return RouteAction.LOCAL, local_replacements[key]
             if key in cdn_replacements:
-                return RouteAction.CDN, cdn_replacements[key]
+                return cdn_route(
+                    cdn_replacements[key], is_texpack=type_id == AssetType.TexturePack
+                )
             if key in replacements:
                 local = self.precheck.local_replacement(replacements[key])
                 if local is not None:
@@ -499,6 +501,9 @@ class TextureStripper:
             if composite:
                 return RouteAction.LOCAL, composite
 
+        if textures.is_color_only(asset_id, map_index, local_replacements, cdn_replacements):
+            return None
+
         # Same specificity as batch responses: exact slot, asset, wildcard slot, type
         keys: list[AssetKey] = [
             f'{asset_id}:{map_index}',
@@ -513,7 +518,7 @@ class TextureStripper:
             )
         cdn_key = next((k for k in keys if k in cdn_replacements), None)
         if cdn_key is not None:
-            return RouteAction.CDN, cdn_replacements[cdn_key]
+            return cdn_route(cdn_replacements[cdn_key], is_texpack=True, map_index=map_index)
         return None
 
     @staticmethod

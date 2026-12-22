@@ -185,13 +185,18 @@ def _requested_representation(decoded: JsonArray, requested: BuildType) -> JsonO
 
 def _select_representation(entry: Entry) -> JsonObject | None:
     """Pick the representation Roblox will deliver from the entry's priority list."""
-    encoded = entry.get('contentRepresentationPriorityList')
-    if not encoded:
-        return None
-    try:
-        decoded = fast_json.loads(_b64decode_padded(encoded))
-    except TypeError, ValueError:
-        return None
+    # MVSDsion: V3 batches nest the list as plain JSON instead of base64. Unread, a slot was
+    # guessed from request order, so a Color rule missed or hit the Normal map at random
+    nested = as_object_dict(entry.get('representation'))
+    decoded = nested.get('priorityList') if nested is not None else None
+    if not isinstance(decoded, list):
+        encoded = entry.get('contentRepresentationPriorityList')
+        if not encoded:
+            return None
+        try:
+            decoded = fast_json.loads(_b64decode_padded(encoded))
+        except TypeError, ValueError:
+            return None
     if not isinstance(decoded, list) or not decoded:
         return None
     requested = _normalized_build_type(entry.get('requestedBuildType'))
