@@ -239,7 +239,7 @@ def run_application() -> None:
     # Qt introduces the app to the desktop portal by this name, which only works
     # before the portal's platform theme makes the first call
     if sys.platform.startswith('linux'):
-        QApplication.setDesktopFileName('fleasion')
+        QApplication.setDesktopFileName('mvsdsion')  # MVSDsion: matches the installed mvsdsion.desktop
 
     # Create Qt application
     app = QApplication(application_arguments(sys.argv))

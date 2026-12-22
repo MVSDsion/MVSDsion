@@ -1981,6 +1981,7 @@ class RandoStuffTab(QWidget):
 
     def _set_selected_account(self, username: str) -> None:
         username = (username or '').strip()
+        self._active_account_name = username  # MVSDsion's Accounts tab marks it "In use"
         if not username:
             self._selected_label.setText(tr('ui.gui.rando_stuff_tab.selected_none'))
             return
@@ -2148,15 +2149,32 @@ class RandoStuffTab(QWidget):
         item = self._account_list.itemAt(pos)
         if item is None:
             return
-        idx = self._account_list.row(item)
+        self.show_account_menu(self._account_list.row(item), self._account_list.viewport().mapToGlobal(pos))
+
+    def show_account_menu(self, idx: int, global_pos: QPoint) -> None:
+        """Change-cookie / Remove menu for one account (also used by MVSDsion's account cards)."""
         menu = QMenu(self)
         change_action = menu.addAction(tr('ui.gui.rando_stuff_tab.change_cookie'))
         remove_action = menu.addAction(tr('ui.gui.rando_stuff_tab.remove'))
-        action = menu.exec(self._account_list.viewport().mapToGlobal(pos))
+        action = menu.exec(global_pos)
         if action == change_action:
             self._change_cookie(idx)
         elif action == remove_action:
             self._remove_account(idx)
+
+    # MVSDsion's Accounts tab: account cards drive the same logic as the list
+
+    def account_names(self) -> list[str]:
+        return [self._account_list.item(row).text() for row in range(self._account_list.count())]
+
+    def switch_account(self, idx: int) -> None:
+        """Use this account (one click on its card)."""
+        self._account_list.setCurrentRow(idx)
+        self._on_switch_account()
+
+    @property
+    def active_account(self) -> str:
+        return getattr(self, '_active_account_name', '')
 
     def _change_cookie(self, idx: int) -> None:
         dlg = AddAccountDialog(self, title=tr('rando.account.change_cookie_title'))

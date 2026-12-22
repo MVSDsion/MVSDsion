@@ -84,7 +84,7 @@ class GlassTheme:
 
         # Keep a stable Wayland app ID for docks
         if not app.desktopFileName():
-            app.setDesktopFileName('fleasion')
+            app.setDesktopFileName('mvsdsion')  # MVSDsion: matches the installed mvsdsion.desktop
 
         ThemeManager.ensure_widget_style(app, 'Fusion')
         app.setPalette(palette(state.settings, base_palette=base_palette))

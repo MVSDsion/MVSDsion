@@ -28,12 +28,63 @@ User ID, so they stay yours.
 
 ## Install
 
+Want to buy skins? Copy your **User ID** in the app (Settings) and send it to
+the owner.
+
+### Windows
+
 1. Download the newest `MVSDsion-…-Windows.exe` from
    [Releases](../../releases).
 2. Open it. The first time, Windows may say the app is from an unknown
    publisher: click **More info → Run anyway**.
-3. Want to buy skins? Copy your **User ID** in the app (Settings) and send it
-   to the owner.
+
+### Linux
+
+MVSDsion runs on any 64-bit Linux from 2022 or newer, for example Ubuntu
+22.04+, Linux Mint 21+, Debian 12+, Fedora 36+, Pop!_OS 22.04+, Arch,
+Manjaro and openSUSE Tumbleweed, on X11 or Wayland. Roblox itself runs through
+[Sober](https://sober.vinegarhq.org). Older systems (such as RHEL, Alma or
+Rocky Linux 9) are not supported.
+
+1. Download the newest `MVSDsion-…-Linux` from [Releases](../../releases).
+2. Allow it to run as a program: right-click the file → **Properties** →
+   **Permissions** → tick **Allow executing file as program**. Or in a
+   terminal:
+
+   ```bash
+   chmod +x ~/Downloads/MVSDsion-*-Linux
+   ```
+
+3. Double-click it, or start it from a terminal:
+
+   ```bash
+   ~/Downloads/MVSDsion-*-Linux
+   ```
+
+   After the first-time setup, MVSDsion adds itself to your app menu. From
+   then on, open it from there like any other app.
+
+Everything MVSDsion needs is built in. Only sound previews use PortAudio from
+your system; if it is missing, the rest still works. To add it:
+
+| Distribution | Command |
+| --- | --- |
+| Ubuntu, Linux Mint, Debian, Pop!_OS | `sudo apt install libportaudio2` |
+| Fedora | `sudo dnf install portaudio` |
+| Arch, Manjaro | `sudo pacman -S portaudio` |
+| openSUSE | `sudo zypper install libportaudio2` |
+
+#### Linux: it does not start?
+
+- **Start it from a terminal** (step 3) and read the last lines it prints.
+- **`GLIBC_2.35 not found`**: your Linux is older than 2022. Update it.
+- **Nothing happens and the terminal mentions `/tmp`**: some systems do not
+  allow programs to run from `/tmp`. Start it with
+  `TMPDIR=~/.cache ~/Downloads/MVSDsion-*-Linux`.
+- **No tray icon on GNOME**: GNOME hides tray icons. Install the
+  *AppIndicator and KStatusNotifierItem Support* extension. Without it, a
+  closed window keeps MVSDsion running in the background: open it again from
+  the app menu and choose to restart it when it says it is already running.
 
 ## How to use it
 
