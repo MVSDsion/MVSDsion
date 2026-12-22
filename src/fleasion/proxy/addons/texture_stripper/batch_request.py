@@ -273,6 +273,10 @@ class BatchRequest:
             and self._route_orm(request_key, asset_id, is_solidmodel=is_solidmodel)
         ):
             return
+        # MVSDsion: a picture for a whole TexturePack ID is its Color map (layer 0) only;
+        # its Normal, Metalness and Roughness maps stay the originals, as with an 'id:0' rule
+        if entry.map_index not in {None, 0} and matched is None and winning is groups[1]:
+            return
         self._route_file(
             request_key,
             entry,
