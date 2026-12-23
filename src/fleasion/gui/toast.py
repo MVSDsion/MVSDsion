@@ -3,7 +3,7 @@
 ``show_toast`` slides one in above the bottom bar; it has an X, closes itself after
 a while (paused while the mouse is over it) and can carry an extra widget (e.g. a
 "Don't show again" checkbox) and buttons. Several toasts stack upwards.
-The update offer (update_toast.py, bottom-left) is separate and unchanged.
+The update offer (update_toast.py, bottom-left) is separate and shares the frosted glass.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEasingCurve, QElapsedTimer, QEvent, QObject, QRectF, Qt, QTimer
-from PySide6.QtGui import QPainter, QPainterPath
+from PySide6.QtGui import QPainter, QPainterPath, QPalette
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from .mvsdsion_common import CardFrame, button_qss, title_label
@@ -55,7 +55,52 @@ def _run(owner: QWidget, duration_ms: int, step: Callable[[float], None], done: 
     timer.start()
 
 
-class Toast(CardFrame):
+class FrostedCard(CardFrame):
+    """Frosted glass: the window behind, blurred, under a light glass surface."""
+
+    veil = 0  # 0..255: how much of the window color lies over the blurred picture
+
+    def refresh_frost(self) -> None:
+        was_visible = self.isVisible()
+        self.hide()
+        picture = self.parentWidget().grab(self.geometry())
+        if was_visible:
+            self.show()
+        if picture.isNull():
+            self._frost = None
+            return
+        small = picture.scaled(
+            max(1, picture.width() // 10),
+            max(1, picture.height() // 10),
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self._frost = small.scaled(
+            picture.size(), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
+
+    def paintEvent(self, a0: object) -> None:  # noqa: N802
+        frost = getattr(self, '_frost', None)
+        if frost is not None:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5), 14.0, 14.0)
+            painter.setClipPath(path)
+            shade = self.palette().color(QPalette.ColorRole.Window)
+            if self.veil:
+                # A Glass window is see-through: without this the sharp page shows too
+                shade.setAlpha(255)
+                painter.fillPath(path, shade)
+            painter.drawPixmap(0, 0, frost)
+            if self.veil:
+                shade.setAlpha(self.veil)
+                painter.fillPath(path, shade)
+            painter.end()
+        super().paintEvent(a0)
+
+
+class Toast(FrostedCard):
     """One glass notification; use ``show_toast``."""
 
     def __init__(
@@ -146,39 +191,6 @@ class Toast(CardFrame):
         if self._on_close is not None:
             self._on_close()
         self._animate(opening=False)
-
-    # Frosted glass: the window behind, blurred, under a light glass surface
-
-    def refresh_frost(self) -> None:
-        was_visible = self.isVisible()
-        self.hide()
-        picture = self._host.grab(self.geometry())
-        if was_visible:
-            self.show()
-        if picture.isNull():
-            self._frost = None
-            return
-        small = picture.scaled(
-            max(1, picture.width() // 10),
-            max(1, picture.height() // 10),
-            Qt.AspectRatioMode.IgnoreAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self._frost = small.scaled(
-            picture.size(), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
-        )
-
-    def paintEvent(self, a0: object) -> None:  # noqa: N802
-        frost = getattr(self, '_frost', None)
-        if frost is not None:
-            painter = QPainter(self)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            path = QPainterPath()
-            path.addRoundedRect(QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5), 14.0, 14.0)
-            painter.setClipPath(path)
-            painter.drawPixmap(0, 0, frost)
-            painter.end()
-        super().paintEvent(a0)
 
     def _animate(self, *, opening: bool) -> None:
         if opening:

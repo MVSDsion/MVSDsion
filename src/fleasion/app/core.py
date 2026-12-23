@@ -201,6 +201,8 @@ def run_application() -> None:
         sys.exit(0)
 
     suppress_dashboard = args.no_dashboard
+    # Set by the update helper: the window was open before, so it comes back
+    just_updated = bool(os.environ.pop('MVSDSION_UPDATE_TARGET', ''))
     log_buffer.log('App', f'Version {__version__}')
 
     # Frozen GUI builds do not have a useful console for Qt's native warnings
@@ -1067,7 +1069,9 @@ def run_application() -> None:
     if startup_options is not None:
         complete_first_time_setup(app_config, startup_options)
         tray.show_replacer_config()
-    elif not suppress_dashboard and app_config.settings.open_dashboard_on_launch:
+    elif just_updated or (
+        not suppress_dashboard and app_config.settings.open_dashboard_on_launch
+    ):
         # Open dashboard on launch if enabled (suppressed when started by autostart task)
         tray.show_replacer_config()
 
@@ -1076,7 +1080,8 @@ def run_application() -> None:
         # should stay in the menu bar (autostart, dashboard-on-launch off) does
         QTimer.singleShot(REOPEN_ARM_DELAY_MS, lambda: install_macos_reopen_handler(app, tray))
 
-    if tray.dashboard_window is not None:
+    # Windows can paint inside show(), before anything could connect to the signal
+    if tray.dashboard_window is not None and not tray.dashboard_window.painted:
         tray.dashboard_window.first_painted.connect(startup_tasks.start)
     else:
         QTimer.singleShot(0, startup_tasks.start)

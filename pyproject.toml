@@ -4,7 +4,7 @@ build-backend = 'uv_build'
 
 [project]
 name = 'fleasion'
-version = "2.5.2"
+version = "2.5.3"
 description = 'MVSDsion - Roblox asset replacer built on Fleasion, with a synced web editor'
 readme = 'README.md'
 requires-python = '>=3.15'

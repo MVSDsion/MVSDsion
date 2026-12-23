@@ -11,13 +11,21 @@ import webbrowser
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtCore import QTimer, Signal
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ..utils.integration.windows_app import start_helper
 from ..utils.logging import log_buffer
 from ..utils.paths import program_executable
-from .mvsdsion_common import CardFrame
+from .toast import FrostedCard
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -58,7 +66,9 @@ def _installed_program() -> str:
     return program_executable() if getattr(sys, 'frozen', False) else ''
 
 
-def _download_program(url: str, sha256: str, target: Path) -> bool:
+def _download_program(
+    url: str, sha256: str, target: Path, on_progress: Callable[[int, int], None]
+) -> bool:
     """Download the release program; keep it only if complete and built for this system."""
     import requests
 
@@ -68,12 +78,13 @@ def _download_program(url: str, sha256: str, target: Path) -> bool:
     try:
         with requests.get(url, stream=True, timeout=(10, 120)) as response:
             response.raise_for_status()
+            expected = int(response.headers.get('Content-Length') or 0)
             with target.open('wb') as handle:
                 for chunk in response.iter_content(1 << 16):
                     handle.write(chunk)
                     digest.update(chunk)
                     size += len(chunk)
-            expected = int(response.headers.get('Content-Length') or 0)
+                    on_progress(size, expected)
         with target.open('rb') as handle:
             start = handle.read(len(magic))
     except (requests.RequestException, OSError) as exc:
@@ -88,10 +99,12 @@ def _download_program(url: str, sha256: str, target: Path) -> bool:
     return True
 
 
-def _install_update(url: str, sha256: str, program: str) -> bool:
+def _install_update(
+    url: str, sha256: str, program: str, on_progress: Callable[[int, int], None]
+) -> bool:
     """Download the new release and have it replace *program* once MVSDsion has closed."""
     new_file = Path(f'{program}.update')  # same folder, so the swap is a plain rename
-    if not _download_program(url, sha256, new_file):
+    if not _download_program(url, sha256, new_file, on_progress):
         return False
     try:
         new_file.chmod(0o755)
@@ -124,10 +137,11 @@ def _start_helper(new_file: Path, program: str) -> None:
     start_helper('mvsdsion-update.cmd', _WINDOWS_HELPER, environment)
 
 
-class UpdateToast(CardFrame):
+class UpdateToast(FrostedCard):
     """Glass card at the bottom-left: a new version or beta, with Install and Later."""
 
     _progress = Signal(str)
+    _downloaded = Signal(int, int)
     _installed = Signal()
     _failed = Signal()
 
@@ -136,13 +150,13 @@ class UpdateToast(CardFrame):
     ) -> None:
         super().__init__(parent)
         self.expressive = True
-        self.solid = True  # it covers the page: nothing may show through
+        self.veil = 150  # it stays over the page: its text must be easy to read
         self._html_url = release.html_url
         self._asset_url = release.asset_url
         self._sha256 = release.sha256
         # Running from source, or no file for this system: only the page can help
         self._program = _installed_program() if release.asset_url else ''
-        self.setFixedWidth(320)
+        self.setFixedWidth(340)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
@@ -161,6 +175,15 @@ class UpdateToast(CardFrame):
         self._note.setWordWrap(True)
         self._note.setStyleSheet('color: palette(placeholder-text);')
         layout.addWidget(self._note)
+        self._bar = QProgressBar()
+        self._bar.setTextVisible(False)
+        self._bar.setFixedHeight(8)
+        self._bar.setStyleSheet(
+            'QProgressBar { background: rgba(127, 127, 127, 70); border: none; border-radius: 4px; }'
+            'QProgressBar::chunk { background: palette(highlight); border-radius: 4px; }'
+        )
+        self._bar.hide()
+        layout.addWidget(self._bar)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
         self._later = QPushButton('Later')
@@ -171,10 +194,20 @@ class UpdateToast(CardFrame):
         buttons.addWidget(self._install)
         layout.addLayout(buttons)
         self._progress.connect(self._note.setText)  # pyright: ignore[reportUnknownMemberType]
+        self._downloaded.connect(self._show_downloaded)  # pyright: ignore[reportUnknownMemberType]
         self._installed.connect(exit_app)  # pyright: ignore[reportUnknownMemberType]
         self._failed.connect(self._on_failed)  # pyright: ignore[reportUnknownMemberType]
         parent.installEventFilter(self)
+        self._frost_timer = QTimer(self)
+        self._frost_timer.setSingleShot(True)
+        # After a new page has faded in. Never straight from a resize: taking the picture
+        # can resize a hidden window, which would start the next picture
+        self._frost_timer.setInterval(450)
+        self._frost_timer.timeout.connect(self.refresh_frost)  # pyright: ignore[reportUnknownMemberType]
+        for tabs in parent.findChildren(QTabWidget):
+            tabs.currentChanged.connect(self._frost_timer.start)  # pyright: ignore[reportUnknownMemberType]
         self._reposition()
+        self.refresh_frost()
         self.show()
         self.raise_()
 
@@ -186,27 +219,41 @@ class UpdateToast(CardFrame):
     def _reposition(self) -> None:
         parent = self.parentWidget()
         if parent is not None:
-            self.adjustSize()
+            self.resize(self.width(), self.heightForWidth(self.width()))
             self.move(_MARGIN, parent.height() - self.height() - _MARGIN)
+            self._frost_timer.start()
 
     def _on_install(self) -> None:
         if not self._program:
             webbrowser.open(self._html_url)
             self.close()
             return
-        self._install.setEnabled(False)
-        self._later.setEnabled(False)
-        self._progress.emit('Downloading the update...')
+        self._install.hide()
+        self._later.hide()
+        self._note.setText('Downloading the update...')
+        self._bar.setRange(0, 0)
+        self._bar.show()
+        self._reposition()
         threading.Thread(target=self._install_worker, name='MVSDsionUpdate', daemon=True).start()
 
     def _on_failed(self) -> None:
         self._note.setText('Update failed. Opening the download page instead.')
         self._later.setText('Close')
-        self._later.setEnabled(True)
+        self._later.show()
+        self._bar.hide()
+        self._reposition()
         webbrowser.open(self._html_url)
 
+    def _show_downloaded(self, done: int, total: int) -> None:
+        self._bar.setRange(0, total)  # 0 when the size is unknown: the bar just keeps moving
+        self._bar.setValue(done)
+        size = f'{done / 1e6:.0f} of {total / 1e6:.0f} MB' if total else f'{done / 1e6:.0f} MB'
+        self._note.setText(f'Downloading the update: {size}')
+
     def _install_worker(self) -> None:
-        if not _install_update(self._asset_url, self._sha256, self._program):
+        if not _install_update(
+            self._asset_url, self._sha256, self._program, self._downloaded.emit
+        ):
             self._failed.emit()
             return
         self._progress.emit('Restarting MVSDsion...')

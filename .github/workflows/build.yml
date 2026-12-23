@@ -99,40 +99,6 @@ jobs:
       - name: Sync dependencies
         run: uv sync --locked --group dev
 
-      # NumPy 2.4+ wheels require x86-64-v2, which drops CPUs that the old
-      # NumPy 2.3 Windows pin still supported. Rebuild the locked version with
-      # no compiled baseline; runtime dispatch keeps SIMD kernels on newer CPUs
-      - name: Restore NumPy wheel
-        id: numpy-cache
-        if: runner.os == 'Windows'
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}/numpy-wheel
-          # Old wheels restored by prefix are rebuilt when the locked NumPy changes
-          key: >-
-            ${{ format('numpy-no-baseline-v3-{0}-{1}-{2}-{3}',
-              runner.os,
-              runner.arch,
-              hashFiles('.python-version', 'src/fleasion/scripts/ci/numpy_wheel.py'),
-              hashFiles('uv.lock')) }}
-          restore-keys: >-
-            ${{ format('numpy-no-baseline-v3-{0}-{1}-{2}-',
-              runner.os,
-              runner.arch,
-              hashFiles('.python-version', 'src/fleasion/scripts/ci/numpy_wheel.py')) }}
-
-      - name: Install NumPy without a CPU baseline
-        if: runner.os == 'Windows'
-        run: uv run --no-sync python -m fleasion.scripts.ci.numpy_wheel --wheel-dir '${{ runner.temp }}/numpy-wheel'
-
-      # Save right away so a later failure doesn't throw away the compiled wheel
-      - name: Save NumPy wheel
-        if: runner.os == 'Windows' && steps.numpy-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ runner.temp }}/numpy-wheel
-          key: ${{ steps.numpy-cache.outputs.cache-primary-key }}
-
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |

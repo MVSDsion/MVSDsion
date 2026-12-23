@@ -828,7 +828,7 @@ class ReplacerConfigWindow(QDialog):
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._preload.cancel)
-        self._first_paint = False
+        self.painted = False
         self._closed = False
         self._cache_viewer_tab: CacheViewerTab | None = None
         self._settings_tab: SettingsTab | None = None
@@ -878,8 +878,8 @@ class ReplacerConfigWindow(QDialog):
     @override
     def paintEvent(self, event: QPaintEvent) -> None:
         super().paintEvent(event)
-        if not self._first_paint and not self._closed:
-            self._first_paint = True
+        if not self.painted and not self._closed:
+            self.painted = True
             self.first_painted.emit()
             self._preload.start(self._preload_tabs())
 
