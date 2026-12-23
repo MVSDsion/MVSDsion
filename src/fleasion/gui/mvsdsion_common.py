@@ -154,6 +154,7 @@ class CardFrame(QFrame):
     # Skin cards use a stronger outline: brighter border, accent on hover, accent glow when on
     expressive = False
     active = False
+    solid = False  # opaque: for cards that lie on top of other content
     LIFT = 3  # px an expressive card rises while hovered
 
     @property
@@ -240,6 +241,10 @@ class CardFrame(QFrame):
         # Translucent glass surface over a light tint of the panel colour
         surface = QColor(colors.section_background)
         surface.setAlpha(95)  # frosted: mostly see-through
+        if self.solid:
+            base = QColor(self.palette().color(QPalette.ColorRole.Window))
+            base.setAlpha(255)
+            painter.fillPath(path, base)
         painter.fillPath(path, surface)
         if flash > 0.0:
             tint = QColor(accent)

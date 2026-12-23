@@ -773,6 +773,7 @@ def run_application() -> None:
 
     # MVSDsion update check: the repo comes from the website (last synced value)
     from ..utils.metadata import APP_VERSION, app_update_repo
+    from ..utils.paths import program_executable
     from ..utils.updates.resolver import UpdateResolver
 
     update_result: dict[str, object] = {}
@@ -780,7 +781,10 @@ def run_application() -> None:
     def _check_for_update() -> None:
         try:
             found = UpdateResolver(
-                APP_VERSION, app_update_repo(), offer_prereleases=True
+                APP_VERSION,
+                app_update_repo(),
+                offer_prereleases=True,
+                program=program_executable() if getattr(sys, 'frozen', False) else '',
             ).check()
         except Exception:  # noqa: BLE001 - a background check must never crash startup
             return
@@ -801,7 +805,7 @@ def run_application() -> None:
 
         central = toast_host(window)  # the dashboard is a QDialog: no centralWidget()
 
-        update_toast_shown['toast'] = UpdateToast(central, found)
+        update_toast_shown['toast'] = UpdateToast(central, found, tray.exit_app)
 
     update_toast_timer = QTimer(app)
     update_toast_timer.setInterval(1500)

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import sys
 from collections.abc import Mapping
 from functools import cached_property
+from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, TypeIs
 from urllib.parse import urlsplit
 
@@ -63,6 +65,7 @@ class ReleaseCandidate(NamedTuple):
     html_url: str
     asset_url: str = ''  # Direct download URL of this system's program, if the release has one
     is_prerelease: bool = False
+    sha256: str = ''  # of that program, from GitHub
 
 
 class UpdateResolver:
@@ -78,7 +81,11 @@ class UpdateResolver:
         *,
         timeout: int = 10,
         offer_prereleases: bool = False,
+        program: str = '',
     ) -> None:
+        # MVSDsion: the running program file, to recognize a release uploaded under a
+        # higher version than the one built into it
+        self.program = program
         # MVSDsion: a stable install hears about betas too, marked as such
         self.offer_prereleases = offer_prereleases
         self.current_version = current_version
@@ -169,7 +176,7 @@ class UpdateResolver:
         if not isinstance(tag, str):
             return None
 
-        asset_name, asset_url, has_programs = self._platform_asset(release)
+        asset_name, asset_url, sha256, has_programs = self._platform_asset(release)
         if has_programs and not asset_url:
             return None  # published for another operating system only
         candidate = _release_version(tag, asset_name)
@@ -184,22 +191,39 @@ class UpdateResolver:
             html_url=html_url or self.releases_page,
             asset_url=asset_url,
             is_prerelease=candidate.is_prerelease or release.get('prerelease') is True,
+            sha256=sha256,
         )
 
     @staticmethod
-    def _platform_asset(release: Mapping[object, object]) -> tuple[str, str, bool]:
-        """This system's program in a release as (name, URL), and whether it has any files."""
+    def _platform_asset(release: Mapping[object, object]) -> tuple[str, str, str, bool]:
+        """This system's program as (name, URL, SHA-256), and whether the release has files."""
         assets = release.get('assets')
         if not _is_object_list(assets):
-            return '', '', False
+            return '', '', '', False
         for asset in assets:
             if not _is_object_mapping(asset):
                 continue
             name = asset.get('name')
             url = asset.get('browser_download_url')
             if isinstance(name, str) and isinstance(url, str) and _is_platform_asset(name):
-                return name, url.strip(), True
-        return '', '', bool(assets)
+                digest = asset.get('digest')
+                sha256 = digest.removeprefix('sha256:') if isinstance(digest, str) else ''
+                return name, url.strip(), sha256, True
+        return '', '', '', bool(assets)
+
+    def _published_version(self, releases: Sequence[object]) -> Version | None:
+        """The version under which the running program file itself was published."""
+        try:
+            with Path(self.program).open('rb') as handle:
+                own = hashlib.file_digest(handle, 'sha256').hexdigest()
+        except OSError:
+            return None
+        for release in releases:
+            if _is_object_mapping(release):
+                name, _url, sha256, _files = self._platform_asset(release)
+                if sha256 == own:
+                    return _release_version(str(release.get('tag_name')), name)
+        return None
 
     def select_update(self, release_data: object) -> ReleaseCandidate | None:
         """Select the highest eligible release for the installed update channel."""
@@ -207,7 +231,6 @@ class UpdateResolver:
         if current is None:
             return None
 
-        follows_prereleases = current.is_prerelease or current.is_devrelease
         releases: Sequence[object]
         if _is_object_mapping(release_data):
             releases = (release_data,)
@@ -216,6 +239,15 @@ class UpdateResolver:
         else:
             return None
 
+        found = self._newest(current, releases)
+        if found is not None and self.program:
+            published = self._published_version(releases)
+            if published is not None and published > current:
+                return self._newest(published, releases)
+        return found
+
+    def _newest(self, current: Version, releases: Sequence[object]) -> ReleaseCandidate | None:
+        follows_prereleases = current.is_prerelease or current.is_devrelease
         candidates: list[ReleaseCandidate] = []
         for release in releases:
             if not _is_object_mapping(release):

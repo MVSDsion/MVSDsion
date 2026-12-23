@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -12,97 +13,122 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from ..utils.logging import log_buffer
+from ..utils.paths import program_executable
 from .mvsdsion_common import CardFrame
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ..utils.updates.resolver import ReleaseCandidate
 
 _MARGIN = 16
 
 
+# Windows locks a running .exe, and a one-file program reads itself until it has closed,
+# so a small script swaps the file afterwards. The paths come from the environment:
+# they may hold any character.
+_WINDOWS_HELPER = r"""@echo off
+set tries=0
+:swap
+move /y "%MVSDSION_UPDATE_NEW%" "%MVSDSION_UPDATE_TARGET%" >nul 2>&1 && goto run
+set /a tries+=1
+if %tries% geq 120 goto run
+ping -n 2 127.0.0.1 >nul
+goto swap
+:run
+if exist "%MVSDSION_UPDATE_NEW%" del "%MVSDSION_UPDATE_NEW%"
+for %%I in ("%MVSDSION_UPDATE_TARGET%") do start "" /d "%%~dpI." "%%~I"
+del "%~f0"
+"""
+_LINUX_HELPER = """tries=0
+while kill -0 "$MVSDSION_UPDATE_PID" 2>/dev/null && [ $tries -lt 120 ]; do
+    sleep 1
+    tries=$((tries + 1))
+done
+mv -f "$MVSDSION_UPDATE_NEW" "$MVSDSION_UPDATE_TARGET"
+exec "$MVSDSION_UPDATE_TARGET"
+"""
+
+
 def _installed_program() -> str:
     """The MVSDsion program file to replace, or '' when running from source."""
-    if sys.platform.startswith('linux'):
-        return sys.executable if getattr(sys, 'frozen', False) else ''
-    launcher = os.environ.get('MVSDSION_LAUNCHER', '')
-    return launcher if launcher.lower().endswith('.exe') and Path(launcher).is_file() else ''
+    return program_executable() if getattr(sys, 'frozen', False) else ''
 
 
-def _download_program(url: str, target: Path) -> bool:
+def _download_program(url: str, sha256: str, target: Path) -> bool:
     """Download the release program; keep it only if complete and built for this system."""
     import requests
 
     magic = b'\x7fELF' if sys.platform.startswith('linux') else b'MZ'
+    digest = hashlib.sha256()
+    size = 0
     try:
         with requests.get(url, stream=True, timeout=(10, 120)) as response:
             response.raise_for_status()
             with target.open('wb') as handle:
                 for chunk in response.iter_content(1 << 16):
                     handle.write(chunk)
+                    digest.update(chunk)
+                    size += len(chunk)
             expected = int(response.headers.get('Content-Length') or 0)
-        size = target.stat().st_size
         with target.open('rb') as handle:
             start = handle.read(len(magic))
     except (requests.RequestException, OSError) as exc:
         log_buffer.log('Update', f'Download failed: {exc}')
         target.unlink(missing_ok=True)
         return False
-    if size < 1_000_000 or (expected and size != expected) or start != magic:
-        log_buffer.log('Update', 'Downloaded file is incomplete or not a program for this system')
+    damaged = (expected and size != expected) or (sha256 and digest.hexdigest() != sha256)
+    if size < 1_000_000 or damaged or start != magic:
+        log_buffer.log('Update', 'Downloaded file is damaged or not a program for this system')
         target.unlink(missing_ok=True)
         return False
     return True
 
 
-def _install_update(url: str, program: str) -> bool:
-    """Put the new release in place of *program* and get it started."""
-    if not sys.platform.startswith('linux'):
-        new_exe = Path(tempfile.gettempdir()) / 'MVSDsion-update.exe'
-        return _download_program(url, new_exe) and _swap_and_restart(new_exe, program)
-
-    # Linux lets a running program be replaced; the rename needs the same folder
-    new_file = Path(f'{program}.update')
+def _install_update(url: str, sha256: str, program: str) -> bool:
+    """Download the new release and have it replace *program* once MVSDsion has closed."""
+    new_file = Path(f'{program}.update')  # same folder, so the swap is a plain rename
+    if not _download_program(url, sha256, new_file):
+        return False
     try:
-        if not _download_program(url, new_file):
-            return False
         new_file.chmod(0o755)
-        new_file.replace(program)
-    except OSError as exc:
-        log_buffer.log('Update', f'Could not replace {program}: {exc}')
-        return False
-    from ..app.restart import restart_fleasion_normally
-
-    return restart_fleasion_normally()
-
-
-def _swap_and_restart(new_exe: Path, target_exe: str) -> bool:
-    """Replace the running .exe after this process exits, then start it again."""
-    helper = Path(tempfile.gettempdir()) / 'mvsdsion-update.cmd'
-    pid = os.getpid()
-    # The .exe is locked while running: wait for our PID to exit, then swap and relaunch
-    script = (
-        '@echo off\r\n'
-        ':wait\r\n'
-        f'tasklist /FI "PID eq {pid}" | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n'
-        f'move /y "{new_exe}" "{target_exe}" >nul\r\n'
-        f'start "" "{target_exe}"\r\n'
-        'del "%~f0"\r\n'
-    )
-    try:
-        helper.write_text(script, encoding='ascii')
-    except OSError as exc:
-        log_buffer.log('Update', f'Could not write the update helper: {exc}')
-        return False
-    creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'DETACHED_PROCESS', 0)
-    try:
-        subprocess.Popen(['cmd', '/c', str(helper)], creationflags=creationflags, close_fds=True)  # noqa: S603,S607
+        _start_helper(new_file, program)
     except OSError as exc:
         log_buffer.log('Update', f'Could not start the update helper: {exc}')
+        new_file.unlink(missing_ok=True)
         return False
     return True
+
+
+def _start_helper(new_file: Path, program: str) -> None:
+    environment = {
+        **os.environ,
+        'MVSDSION_UPDATE_NEW': str(new_file),
+        'MVSDSION_UPDATE_TARGET': program,
+        'MVSDSION_UPDATE_PID': str(os.getpid()),
+        # The new program must not look for its files in this one's unpacked folder
+        'PYINSTALLER_RESET_ENVIRONMENT': '1',
+    }
+    if sys.platform.startswith('linux'):
+        library_path = environment.pop('LD_LIBRARY_PATH_ORIG', '')
+        environment.pop('LD_LIBRARY_PATH', None)
+        if library_path:
+            environment['LD_LIBRARY_PATH'] = library_path
+        subprocess.Popen(  # noqa: S603
+            ['/bin/sh', '-c', _LINUX_HELPER], env=environment, start_new_session=True
+        )
+        return
+    helper = Path(tempfile.gettempdir()) / 'mvsdsion-update.cmd'
+    helper.write_text(_WINDOWS_HELPER, encoding='ascii')
+    subprocess.Popen(  # noqa: S603
+        [os.environ.get('COMSPEC', 'cmd.exe'), '/d', '/c', f'.\\{helper.name}'],
+        cwd=helper.parent,
+        env=environment,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+    )
 
 
 class UpdateToast(CardFrame):
@@ -110,12 +136,19 @@ class UpdateToast(CardFrame):
 
     _progress = Signal(str)
     _installed = Signal()
+    _failed = Signal()
 
-    def __init__(self, parent: QWidget, release: ReleaseCandidate) -> None:
+    def __init__(
+        self, parent: QWidget, release: ReleaseCandidate, exit_app: Callable[[], None]
+    ) -> None:
         super().__init__(parent)
         self.expressive = True
+        self.solid = True  # it covers the page: nothing may show through
         self._html_url = release.html_url
         self._asset_url = release.asset_url
+        self._sha256 = release.sha256
+        # Running from source, or no file for this system: only the page can help
+        self._program = _installed_program() if release.asset_url else ''
         self.setFixedWidth(320)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
@@ -126,7 +159,11 @@ class UpdateToast(CardFrame):
         title.setWordWrap(True)
         title.setStyleSheet('font-weight: 600;')
         layout.addWidget(title)
-        note = 'Install it now and MVSDsion restarts.'
+        note = (
+            'Install it now and MVSDsion restarts.'
+            if self._program
+            else 'This copy cannot update itself. Get the new version from its page.'
+        )
         self._note = QLabel(f'A beta can still have bugs. {note}' if beta else note)
         self._note.setWordWrap(True)
         self._note.setStyleSheet('color: palette(placeholder-text);')
@@ -136,12 +173,13 @@ class UpdateToast(CardFrame):
         self._later = QPushButton('Later')
         self._later.clicked.connect(self.close)  # pyright: ignore[reportUnknownMemberType]
         buttons.addWidget(self._later)
-        self._install = QPushButton('Install')
+        self._install = QPushButton('Install' if self._program else 'Open page')
         self._install.clicked.connect(self._on_install)  # pyright: ignore[reportUnknownMemberType]
         buttons.addWidget(self._install)
         layout.addLayout(buttons)
         self._progress.connect(self._note.setText)  # pyright: ignore[reportUnknownMemberType]
-        self._installed.connect(self._quit)  # pyright: ignore[reportUnknownMemberType]
+        self._installed.connect(exit_app)  # pyright: ignore[reportUnknownMemberType]
+        self._failed.connect(self._on_failed)  # pyright: ignore[reportUnknownMemberType]
         parent.installEventFilter(self)
         self._reposition()
         self.show()
@@ -159,28 +197,25 @@ class UpdateToast(CardFrame):
             self.move(_MARGIN, parent.height() - self.height() - _MARGIN)
 
     def _on_install(self) -> None:
-        target = _installed_program()
-        if not target or not self._asset_url:
-            # Running from source (or no file for this system): just open the download page
+        if not self._program:
             webbrowser.open(self._html_url)
             self.close()
             return
         self._install.setEnabled(False)
         self._later.setEnabled(False)
         self._progress.emit('Downloading the update...')
-        threading.Thread(target=self._install_worker, args=(target,), name='MVSDsionUpdate', daemon=True).start()
+        threading.Thread(target=self._install_worker, name='MVSDsionUpdate', daemon=True).start()
 
-    def _install_worker(self, target: str) -> None:
-        if not _install_update(self._asset_url, target):
-            self._progress.emit('Update failed. Opening the download page instead.')
-            webbrowser.open(self._html_url)
+    def _on_failed(self) -> None:
+        self._note.setText('Update failed. Opening the download page instead.')
+        self._later.setText('Close')
+        self._later.setEnabled(True)
+        webbrowser.open(self._html_url)
+
+    def _install_worker(self) -> None:
+        if not _install_update(self._asset_url, self._sha256, self._program):
+            self._failed.emit()
             return
         self._progress.emit('Restarting MVSDsion...')
         # A signal reaches the GUI thread; a timer started in this thread never fires
         self._installed.emit()
-
-    @staticmethod
-    def _quit() -> None:
-        app = QApplication.instance()
-        if app is not None:
-            app.quit()
