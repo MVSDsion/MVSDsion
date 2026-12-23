@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import os
 import subprocess
+import time
 from pathlib import Path
 
 from fleasion.proxy.roblox_hosts import MODULE_INTERCEPT_HOSTS
@@ -203,6 +205,24 @@ def install_ca_into_windows_root(ca_cert_path: Path, ca_pem: str) -> None:
         'Certificate',
         f'Failed to install CA into Windows Root store: {err or result.returncode}',
     )
+
+
+def remove_ca_from_windows_root(ca_cert_path: Path) -> bool:
+    """Stop Windows from trusting this CA; asks for administrator rights only if it does."""
+    try:
+        thumbprint = _ca_thumbprint_sha1(ca_cert_path.read_text(encoding='ascii'))
+    except OSError, ValueError:
+        return True  # never created
+    if not _certutil_store_has_thumbprint('Root', thumbprint):
+        return True
+    ctypes.windll.shell32.ShellExecuteW(  # pyright: ignore[reportAttributeAccessIssue]
+        None, 'runas', _CERTUTIL_EXE, f'-delstore Root {thumbprint}', None, 0
+    )
+    for _ in range(20):
+        if not _certutil_store_has_thumbprint('Root', thumbprint):
+            return True
+        time.sleep(0.25)
+    return False
 
 
 #

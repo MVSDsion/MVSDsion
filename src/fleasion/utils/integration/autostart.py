@@ -246,6 +246,16 @@ def _delete_windows_run_entry() -> bool:
     return True
 
 
+def remove_windows_autostart_of(program: str) -> None:
+    """Remove the autostart entry if it starts *program* (Fleasion uses the same name)."""
+    try:
+        entry = _query_windows_run_value()
+    except ImportError, OSError:
+        return
+    if entry is not None and program.casefold() in str(entry[0]).casefold():
+        _delete_windows_run_entry()
+
+
 def _cleanup_legacy_windows_task(marker: Path, flags: int) -> None:
     """Delete the old scheduled task and persist the migration result."""
     query = _run_command(
@@ -372,7 +382,7 @@ def _get_launch_info() -> LaunchInfo:
             }
 
     if getattr(sys, 'frozen', False):
-        from .paths import program_executable
+        from fleasion.utils.paths import program_executable
 
         return {
             'mode': 'exe',

@@ -28,6 +28,8 @@ class ApplicationArguments(argparse.Namespace):
     autostart_proxy_mode: ProxyMode | None
     repair_roblox_permissions: bool
     repair_firewall: bool
+    uninstall: bool
+    quiet: bool
     cleanup_hosts: bool
     mvsdsion_gdk_debugger: bool
     microprofile: bool
@@ -73,6 +75,8 @@ def parse_application_args(arguments: Sequence[str] | None = None) -> Applicatio
     )
     parser.add_argument('--repair-roblox-permissions', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--repair-firewall', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--uninstall', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--quiet', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--cleanup-hosts', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--mvsdsion-gdk-debugger', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--microprofile', action='store_true', help=argparse.SUPPRESS)

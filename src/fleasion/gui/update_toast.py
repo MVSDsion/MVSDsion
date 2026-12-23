@@ -6,7 +6,6 @@ import hashlib
 import os
 import subprocess
 import sys
-import tempfile
 import threading
 import webbrowser
 from pathlib import Path
@@ -15,6 +14,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from ..utils.integration.windows_app import start_helper
 from ..utils.logging import log_buffer
 from ..utils.paths import program_executable
 from .mvsdsion_common import CardFrame
@@ -121,14 +121,7 @@ def _start_helper(new_file: Path, program: str) -> None:
             ['/bin/sh', '-c', _LINUX_HELPER], env=environment, start_new_session=True
         )
         return
-    helper = Path(tempfile.gettempdir()) / 'mvsdsion-update.cmd'
-    helper.write_text(_WINDOWS_HELPER, encoding='ascii')
-    subprocess.Popen(  # noqa: S603
-        [os.environ.get('COMSPEC', 'cmd.exe'), '/d', '/c', f'.\\{helper.name}'],
-        cwd=helper.parent,
-        env=environment,
-        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-    )
+    start_helper('mvsdsion-update.cmd', _WINDOWS_HELPER, environment)
 
 
 class UpdateToast(CardFrame):

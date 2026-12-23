@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
+from fleasion.utils.integration import windows_app
 from fleasion.utils.logging import log_buffer
 from fleasion.utils.metadata import APP_NAME, APP_VERSION
 from fleasion.utils.paths import USER_HOME, get_icon_path
@@ -95,7 +96,7 @@ def _find_project_root() -> Path | None:
 
 def _launch_command() -> tuple[list[str], Path | None, dict[str, str]]:
     if getattr(sys, 'frozen', False):
-        from .paths import program_executable
+        from fleasion.utils.paths import program_executable
 
         executable = Path(program_executable())
         return [str(executable)], executable.parent, {}
@@ -119,7 +120,7 @@ def _launch_command() -> tuple[list[str], Path | None, dict[str, str]]:
     return [sys.executable, '-m', 'fleasion'], None, {}
 
 
-def _remove_windows_shortcut() -> bool:
+def remove_windows_shortcut() -> bool:
     try:
         WINDOWS_START_MENU_SHORTCUT_PATH.unlink(missing_ok=True)
     except OSError as exc:
@@ -168,7 +169,9 @@ def _create_windows_shortcut_runtime(
 
 def _create_windows_shortcut() -> bool:
     command, working_dir, _env = _launch_command()
-    return _create_windows_shortcut_runtime(command, working_dir, get_icon_path())
+    # A one-file program's own icon file is gone once it has closed
+    icon = Path(command[0]) if getattr(sys, 'frozen', False) else get_icon_path()
+    return _create_windows_shortcut_runtime(command, working_dir, icon)
 
 
 def _macos_launcher_script(
@@ -321,7 +324,9 @@ def _create_linux_desktop_entries() -> bool:
 def sync_desktop_integration(enabled: bool) -> bool:
     """Ensure desktop/start-menu integration matches the desired state."""
     if sys.platform == 'win32':
-        return _create_windows_shortcut() if enabled else _remove_windows_shortcut()
+        if not windows_app.is_main_copy():
+            return True  # the Start menu entry belongs to the installed release
+        return _create_windows_shortcut() if enabled else remove_windows_shortcut()
     if sys.platform == 'darwin':
         return _create_macos_app() if enabled else _remove_macos_app()
     if sys.platform.startswith('linux'):

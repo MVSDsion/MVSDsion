@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from threading import Thread
 from typing import TYPE_CHECKING
 
@@ -10,6 +11,7 @@ from PySide6.QtCore import QObject, Signal, Slot
 from fleasion.app.qt_runtime import linux_gui_dependency_packages
 from fleasion.proxy.system.roblox_installs import find_roblox_dirs
 from fleasion.utils.integration.autostart import sync_autostart
+from fleasion.utils.integration import windows_app
 from fleasion.utils.integration.shortcuts import sync_desktop_integration
 from fleasion.utils.logging import log_buffer
 from fleasion.utils.paths import CONFIG_DIR
@@ -66,13 +68,16 @@ class StartupTasks(QObject):
             log_buffer.log('FastFlags', f'Could not preload cached names: {exc}')
 
     def _sync_integrations(self) -> None:
+        main_copy = sys.platform != 'win32' or windows_app.is_main_copy()
+        if main_copy and sys.platform == 'win32':
+            windows_app.register_app()
         if self._desktop:
             try:
                 self.desktop_failed = not sync_desktop_integration(enabled=True)
             except (OSError, RuntimeError, TypeError, ValueError) as exc:
                 self.desktop_failed = True
                 log_buffer.log('DesktopIntegration', f'Launch integration sync failed: {exc}')
-        if self._autostart:
+        if self._autostart and main_copy:
             try:
                 self.autostart_failed = not sync_autostart(
                     enabled=True, config_dir=CONFIG_DIR, proxy_mode=self._proxy_mode

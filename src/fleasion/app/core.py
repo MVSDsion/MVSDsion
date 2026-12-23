@@ -117,6 +117,7 @@ from fleasion.utils.windows.microprofiler import start_microprofiler
 from fleasion.widgets.style import ButtonOrderStyle
 lazy from fleasion.app.dialogs.macos_rosemary_notice import show_macos_rosemary_notice
 lazy from fleasion.app.dialogs.onboarding import prompt_first_time_setup
+lazy from fleasion.app.uninstall import uninstall_application
 lazy from fleasion.app.macos_menu_bridge import MacOSMenuBridge
 lazy from fleasion.gui.macos_rosemary_updates import start_rosemary_update_check
 lazy from fleasion.modifications.macos_bootstrapper_bridge import MacBootstrapperBridge
@@ -159,6 +160,8 @@ def run_application() -> None:
     args = parse_application_args()
     if args.mvsdsion_gdk_debugger:
         sys.exit(platform_windows.run_gdk_debugger_command_line())
+    if args.uninstall:
+        sys.exit(uninstall_application(quiet=args.quiet))
     if args.cleanup_hosts:
         sys.exit(cleanup_hosts_once())
     if args.repair_autostart:
