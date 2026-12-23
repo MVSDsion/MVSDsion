@@ -23,7 +23,7 @@ _ERRORS = (PermissionError, RuntimeError, OSError, ValueError)
 def choose_default(
     parent: QWidget,
     service: MVSDsionService,
-    _name: str,
+    own_key: str,
     options: tuple[DefaultSkin, ...],
     current: DefaultSkin | None = None,
     on_pick_live: object = None,
@@ -31,7 +31,7 @@ def choose_default(
     """Ask which original skin is replaced (in-window picker); ``None`` = cancelled."""
     from .default_picker import pick_default
 
-    return pick_default(parent, service, options, current, on_pick_live)
+    return pick_default(parent, service, own_key, options, current, on_pick_live)
 
 
 def handle_conflicts(
@@ -76,7 +76,7 @@ def toggle_skin(parent: QWidget, service: MVSDsionService, block: SkinBlock) -> 
         default = service.skin_default(block)
         if len(options) > 1 and default is None:
             # First time only; afterwards the picked skin is used (change it with the icon)
-            default = choose_default(parent, service, block.name, options)
+            default = choose_default(parent, service, block.key, options)
             if default is None:
                 return
         disable = handle_conflicts(parent, service, block.name, service.skin_conflicts(block, default))
@@ -133,6 +133,6 @@ def pick_skin_default(parent: QWidget, service: MVSDsionService, block: SkinBloc
         return
     # The picker stays open; each pick is applied live
     choose_default(
-        parent, service, block.name, options, service.skin_default(block),
+        parent, service, block.key, options, service.skin_default(block),
         on_pick_live=lambda default: change_skin_default(parent, service, block, default),
     )

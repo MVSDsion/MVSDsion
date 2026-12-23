@@ -121,6 +121,15 @@ class SkinChoices:
     def skin_conflicts(self, block: SkinBlock, default: DefaultSkin | None) -> list[tuple[str, str]]:
         return self.conflicts(self._skin_sources(block, default), skip=block.key)
 
+    def default_users(
+        self, item: DefaultSkin, options: tuple[DefaultSkin, ...], *, skip: str = ''
+    ) -> list[str]:
+        """Names of the enabled skins and studios that already replace the default skin ``item``."""
+        ids = set(item.id_dict.values())
+        # Default skins often share an ID (the same mesh); only its own IDs tell which one is used
+        shared = {value for other in options if other.key != item.key for value in other.id_dict.values()}
+        return [label for _key, label in self.conflicts(ids - shared or ids, skip=skip)]
+
     def conflict_policy(self) -> str:
         return self.store.conflict_policy()
 

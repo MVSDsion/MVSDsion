@@ -154,7 +154,7 @@ class StudioCard(CardFrame):
     def _choose(self) -> None:
         manager = self.service.studios
         choose_default(
-            self, self.service, 'the custom color', manager.defaults(self.category),
+            self, self.service, f'studio:{self.category}', manager.defaults(self.category),
             manager.chosen_default(self.category), on_pick_live=self._pick_default,
         )
 

@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .mvsdsion_common import CardFrame, title_label
+from .mvsdsion_common import CardFrame, Tag, title_label
 from .preview_frame import PreviewFrame
 
 if TYPE_CHECKING:
@@ -53,6 +53,8 @@ class _Tile(CardFrame):
         self.image.set_active(current)
         self.image.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(self.image)
+        self.used_pill = Tag('In use', self.image)
+        self.used_pill.hide()
         name = QLabel(item.name)
         name.setAlignment(Qt.AlignmentFlag.AlignCenter)
         name.setWordWrap(True)
@@ -70,6 +72,17 @@ class _Tile(CardFrame):
         if pixmap.loadFromData(data):
             self.image.set_pixmap(pixmap)
 
+    def set_users(self, names: list[str]) -> None:
+        """Mark the tile while other skins already replace this original skin."""
+        self.used_pill.setVisible(bool(names))
+        self.setToolTip(f'Already in use by {", ".join(names)}' if names else '')
+
+    def showEvent(self, a0: object) -> None:  # noqa: N802
+        super().showEvent(a0)  # pyright: ignore[reportArgumentType]
+        self.used_pill.ensurePolished()
+        self.used_pill.adjustSize()
+        self.used_pill.move(8, self.image.height() - 8 - self.used_pill.height())
+
     def mousePressEvent(self, a0: QMouseEvent | None) -> None:  # noqa: N802
         self._on_pick(self.item)  # type: ignore[operator]
 
@@ -85,10 +98,14 @@ class DefaultPickerPanel(QWidget):
         service: MVSDsionService,
         options: tuple[DefaultSkin, ...],
         current: DefaultSkin | None,
+        own_key: str,
         on_pick_live: object = None,
     ) -> None:
         super().__init__(host)
         self.result: DefaultSkin | None = None
+        self._service = service
+        self._options = options
+        self._own_key = own_key  # The skin or studio being set up; its own use is not marked
         self._on_pick_live = on_pick_live  # Set: apply each pick and stay open
         self._closing = False
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -113,6 +130,12 @@ class DefaultPickerPanel(QWidget):
             grid.addWidget(tile, index // _COLUMNS, index % _COLUMNS)
         layout.addLayout(grid)
         service.image_loaded.connect(self._on_image)  # pyright: ignore[reportUnknownMemberType]
+        self._mark_used()
+        service.replacements_changed.connect(self._mark_used)  # pyright: ignore[reportUnknownMemberType]
+
+    def _mark_used(self) -> None:
+        for tile in self._tiles:
+            tile.set_users(self._service.default_users(tile.item, self._options, skip=self._own_key))
 
     def _on_image(self, key: str, data: bytes) -> None:
         for tile in self._tiles:
@@ -220,12 +243,13 @@ def _host(widget: QWidget) -> QWidget:
 def pick_default(
     parent: QWidget,
     service: MVSDsionService,
+    own_key: str,
     options: tuple[DefaultSkin, ...],
     current: DefaultSkin | None = None,
     on_pick_live: object = None,
 ) -> DefaultSkin | None:
     """Show the picker over the window and wait for the choice (``None`` = cancelled)."""
-    panel = DefaultPickerPanel(_host(parent), service, options, current, on_pick_live)
+    panel = DefaultPickerPanel(_host(parent), service, options, current, own_key, on_pick_live)
     # Grow out of the badge that was clicked (or the card/window that asked)
     badge = getattr(parent, 'badge', None)
     panel.source_widget = badge if isinstance(badge, QWidget) and badge.isVisible() else parent
