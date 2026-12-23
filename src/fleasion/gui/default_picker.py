@@ -53,7 +53,7 @@ class _Tile(CardFrame):
         self.image.set_active(current)
         self.image.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(self.image)
-        self.used_pill = Tag('In use', self.image)
+        self.used_pill = Tag('', self.image)
         self.used_pill.hide()
         name = QLabel(item.name)
         name.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -73,12 +73,21 @@ class _Tile(CardFrame):
             self.image.set_pixmap(pixmap)
 
     def set_users(self, names: list[str]) -> None:
-        """Mark the tile while other skins already replace this original skin."""
+        """Name the other enabled skins that already replace this original skin."""
+        more = f' +{len(names) - 1}' if len(names) > 1 else ''
+        metrics = self.used_pill.fontMetrics()
+        room = _TILE - 32 - metrics.horizontalAdvance(more)  # margins and the tag's own padding
+        name = metrics.elidedText(names[0], Qt.TextElideMode.ElideRight, room) if names else ''
+        self.used_pill.setText(name + more)
+        self._place_pill()
         self.used_pill.setVisible(bool(names))
         self.setToolTip(f'Already in use by {", ".join(names)}' if names else '')
 
     def showEvent(self, a0: object) -> None:  # noqa: N802
         super().showEvent(a0)  # pyright: ignore[reportArgumentType]
+        self._place_pill()
+
+    def _place_pill(self) -> None:
         self.used_pill.ensurePolished()
         self.used_pill.adjustSize()
         self.used_pill.move(8, self.image.height() - 8 - self.used_pill.height())
